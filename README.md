@@ -128,7 +128,7 @@ fiber new PROJECT [module name] [flags]
   Specific the go module name
 
   fiber new fiber-demo --middleware recover,logger,cors
-  Generate a basic project with the chosen middlewares (asked interactively in a terminal)
+  Generate a basic project with these middlewares, without asking
 
   fiber new fiber-demo -t=complex
   Generate a complex project
