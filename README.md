@@ -127,6 +127,9 @@ fiber new PROJECT [module name] [flags]
   fiber new fiber-demo your.own/module/name
   Specific the go module name
 
+  fiber new fiber-demo --middleware recover,logger,cors
+  Generate a basic project with the chosen middlewares (asked interactively in a terminal)
+
   fiber new fiber-demo -t=complex
   Generate a complex project
 
@@ -143,10 +146,13 @@ fiber new PROJECT [module name] [flags]
 ### Options
 
 ```text
-  -h, --help              help for new
-  -r, --repo string       complex boilerplate repo name in github or other repo url (default "gofiber/boilerplate")
-  -t, --template string   basic|complex (default "basic")
+  -h, --help                 help for new
+      --middleware strings   middlewares for the basic template, comma separated (empty for none): recover,requestid,logger,helmet,cors,limiter,compress
+  -r, --repo string          complex boilerplate repo name in github or other repo url (default "gofiber/boilerplate")
+  -t, --template string      basic|complex (default "basic")
 ```
+
+In a terminal, `fiber new` asks which middlewares the basic template's `main.go` registers, with `logger` preselected. Without a terminal and without `--middleware`, the project gets `logger` only, as before. The middlewares are registered in a fixed order whatever order they are given in: recover, requestid, logger, helmet, cors, limiter, compress, so `recover` catches panics from the others and `requestid` runs before `logger` can print its ID.
 
 ## fiber migrate
 
