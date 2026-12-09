@@ -1,22 +1,66 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
+	"go/format"
 	"os"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
+
+	"github.com/gofiber/cli/cmd/internal"
 )
 
 var (
 	templateType string
 	repo         string
+	middlewares  []string
 )
 
+type middleware struct {
+	name, alias string
+}
+
+const basicTemplateType = "basic"
+
+var (
+	middlewareCatalog = []middleware{
+		{name: "recover", alias: "recoverer"},
+		{name: "requestid"},
+		{name: "logger"},
+		{name: "helmet"},
+		{name: "cors"},
+		{name: "limiter"},
+		{name: "compress"},
+	}
+	defaultMiddlewares = []string{"logger"}
+
+	isInteractive = func() bool {
+		return term.IsTerminal(os.Stdin.Fd()) && term.IsTerminal(os.Stdout.Fd())
+	}
+	selectMiddlewares = func(options, preselected []string) ([]string, error) {
+		return internal.NewMultiSelect("Select middlewares:", options, preselected...).Selected()
+	}
+)
+
+func middlewareNames() []string {
+	names := make([]string, len(middlewareCatalog))
+	for i, m := range middlewareCatalog {
+		names[i] = m.name
+	}
+	return names
+}
+
 func init() {
-	newCmd.Flags().StringVarP(&templateType, "template", "t", "basic", "basic|complex")
+	newCmd.Flags().StringVarP(&templateType, "template", "t", basicTemplateType, "basic|complex")
 	newCmd.Flags().StringVarP(&repo, "repo", "r", defaultRepo, "complex boilerplate repo name in github or other repo url")
+	newCmd.Flags().StringSliceVar(&middlewares, "middleware", nil,
+		"middlewares for the basic template, comma separated (empty for none): "+strings.Join(middlewareNames(), ","))
 }
 
 var newCmd = &cobra.Command{
@@ -43,6 +87,11 @@ func newRunE(cmd *cobra.Command, args []string) (err error) {
 	}
 	projectPath := fmt.Sprintf("%s%c%s", wd, os.PathSeparator, projectName)
 
+	selected, err := chooseMiddlewares(cmd)
+	if err != nil {
+		return err
+	}
+
 	if err := createProject(projectPath); err != nil {
 		return err
 	}
@@ -54,11 +103,6 @@ func newRunE(cmd *cobra.Command, args []string) (err error) {
 		}
 	}()
 
-	create := createBasic
-	if templateType != "basic" {
-		create = createComplex
-	}
-
 	defer func() {
 		if err == nil {
 			cmd.Printf(newSuccessTemplate,
@@ -66,7 +110,66 @@ func newRunE(cmd *cobra.Command, args []string) (err error) {
 		}
 	}()
 
-	return create(projectPath, modName)
+	if templateType != basicTemplateType {
+		return createComplex(projectPath, modName)
+	}
+	return createBasic(projectPath, modName, selected)
+}
+
+func chooseMiddlewares(cmd *cobra.Command) ([]string, error) {
+	if cmd.Flags().Changed("middleware") {
+		if templateType != basicTemplateType {
+			return nil, errors.New("--middleware applies to the basic template only")
+		}
+		return parseMiddlewares(middlewares)
+	}
+	if templateType != basicTemplateType || !isInteractive() {
+		return defaultMiddlewares, nil
+	}
+	selected, err := selectMiddlewares(middlewareNames(), defaultMiddlewares)
+	if err != nil {
+		return nil, fmt.Errorf("select middlewares: %w", err)
+	}
+	return selected, nil
+}
+
+func parseMiddlewares(names []string) ([]string, error) {
+	known := middlewareNames()
+	var selected []string
+	for _, name := range names {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" || slices.Contains(selected, name) {
+			continue
+		}
+		if !slices.Contains(known, name) {
+			return nil, fmt.Errorf("unknown middleware %q, choose from: %s", name, strings.Join(known, ", "))
+		}
+		selected = append(selected, name)
+	}
+	return selected, nil
+}
+
+func basicTemplate(selected []string) ([]byte, error) {
+	var imports, uses strings.Builder
+	for _, m := range middlewareCatalog {
+		if !slices.Contains(selected, m.name) {
+			continue
+		}
+		ident := m.name
+		if m.alias != "" {
+			ident = m.alias
+			fmt.Fprintf(&imports, "%s ", m.alias)
+		}
+		fmt.Fprintf(&imports, "%q\n", "github.com/gofiber/fiber/v3/middleware/"+m.name)
+		fmt.Fprintf(&uses, "app.Use(%s.New())\n", ident)
+	}
+
+	src := fmt.Sprintf(newBasicTemplate, imports.String(), uses.String())
+	formatted, err := format.Source([]byte(src))
+	if err != nil {
+		return nil, fmt.Errorf("format main.go: %w", err)
+	}
+	return formatted, nil
 }
 
 func createProject(projectPath string) error {
@@ -81,8 +184,12 @@ func createProject(projectPath string) error {
 	return nil
 }
 
-func createBasic(projectPath, modName string) error {
-	if err := createFile(fmt.Sprintf("%s%cmain.go", projectPath, os.PathSeparator), newBasicTemplate); err != nil {
+func createBasic(projectPath, modName string, selected []string) error {
+	mainGo, err := basicTemplate(selected)
+	if err != nil {
+		return err
+	}
+	if err := createFile(fmt.Sprintf("%s%cmain.go", projectPath, os.PathSeparator), string(mainGo)); err != nil {
 		return err
 	}
 
@@ -139,6 +246,9 @@ var (
   fiber new fiber-demo your.own/module/name
   Specific the go module name
 
+  fiber new fiber-demo --middleware recover,logger,cors
+  Generate a basic project with these middlewares, without asking
+
   fiber new fiber-demo -t=complex
   Generate a complex project
 
@@ -157,13 +267,11 @@ import (
 	"log"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/logger"
-)
+	%s)
 
 func main() {
 	app := fiber.New()
-	app.Use(logger.New())
-
+	%s
 	app.Get("/", func(c fiber.Ctx) error {
 		return c.SendString("Hello, World!")
 	})
