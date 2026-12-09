@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -295,10 +296,16 @@ func Test_New_Run_Middleware(t *testing.T) {
 		resetNewState(t)
 		setupCmd()
 		defer teardownCmd()
+		wd, err := os.Getwd()
+		require.NoError(t, err)
 
 		out, err := runCobraCmd(newCmd, "unknown_middleware", "--middleware", "nope")
 		require.Error(t, err)
 		assert.Contains(t, out, `unknown middleware "nope"`)
-		assert.NoDirExists(t, "unknown_middleware")
+		// createProject chdirs into the new directory, so check from where the run started
+		assert.NoDirExists(t, filepath.Join(wd, "unknown_middleware"))
+		got, err := os.Getwd()
+		require.NoError(t, err)
+		assert.Equal(t, wd, got)
 	})
 }
