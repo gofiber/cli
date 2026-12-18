@@ -17,7 +17,7 @@ const proxyHeaderNote = "// TODO: v3 reads ProxyHeader only from a proxy that Tr
 
 // MigrateTrustedProxyConfig renames EnableTrustedProxyCheck to TrustProxy and moves
 // TrustedProxies, whatever its value, to TrustProxyConfig.Proxies, in a fiber.Config
-// literal and in an assignment to a field of a config. A ProxyHeader that v2 read from
+// literal and in a selector on a config the file declares as a fiber.Config. A ProxyHeader that v2 read from
 // every client is given a note: v3 ignores it unless the proxy is trusted.
 func MigrateTrustedProxyConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, migrateTrustedProxyContent)
@@ -37,7 +37,7 @@ func migrateTrustedProxyContent(content string) string {
 		!strings.Contains(content, "ProxyHeader") {
 		return content
 	}
-	src, ok := parseForEdits(content)
+	src, ok := parseForEditsResolved(content)
 	if !ok {
 		return content
 	}
@@ -53,6 +53,11 @@ func migrateTrustedProxyContent(content string) string {
 				migrateTrustedProxyLiteral(src, n, fiber)
 			}
 		case *ast.SelectorExpr:
+			// A field of a config the file declares as a fiber.Config, not a field of
+			// the project's own type that shares the name.
+			if !isFiberConfig(n.X, fiber) {
+				return true
+			}
 			switch n.Sel.Name {
 			case "EnableTrustedProxyCheck":
 				src.replace(n.Sel, "TrustProxy")

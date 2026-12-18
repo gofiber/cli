@@ -19,6 +19,9 @@ const (
 // defaultFiberName is the name new code gives Fiber in a file that does not import it.
 const defaultFiberName = "fiber"
 
+// typeConfig is the name of the config type of Fiber and of its middlewares.
+const typeConfig = "Config"
+
 // The predeclared constants that migrations compare values with.
 const (
 	identTrue  = "true"
@@ -50,6 +53,78 @@ func parseForEdits(content string) (*sourceEdits, bool) {
 		return nil, false
 	}
 	return &sourceEdits{content: content, fset: fset, file: file}, true
+}
+
+// parseForEditsResolved is parseForEdits with the identifiers of the file resolved to their
+// declarations, for a migration that has to tell what a name stands for.
+func parseForEditsResolved(content string) (*sourceEdits, bool) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "", content, parser.ParseComments)
+	if err != nil {
+		return nil, false
+	}
+	return &sourceEdits{content: content, fset: fset, file: file}, true
+}
+
+// isFiberConfig reports whether e is a fiber.Config, as far as the file tells: a literal of
+// it, the Config of an app, or a variable or parameter the file declares as one. It needs
+// a file parsed with parseForEditsResolved.
+func isFiberConfig(e ast.Expr, fiber string) bool {
+	return isFiberConfigDepth(e, fiber, 0)
+}
+
+func isFiberConfigDepth(e ast.Expr, fiber string, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch e := e.(type) {
+	case *ast.ParenExpr:
+		return isFiberConfigDepth(e.X, fiber, depth+1)
+	case *ast.StarExpr:
+		return isFiberConfigDepth(e.X, fiber, depth+1)
+	case *ast.UnaryExpr:
+		return e.Op == token.AND && isFiberConfigDepth(e.X, fiber, depth+1)
+	case *ast.CompositeLit:
+		return isPkgSelector(e.Type, fiber, "Config")
+	case *ast.CallExpr:
+		// app.Config()
+		sel, ok := e.Fun.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == typeConfig && len(e.Args) == 0
+	case *ast.Ident:
+		if e.Obj == nil {
+			return false
+		}
+		switch d := e.Obj.Decl.(type) {
+		case *ast.Field:
+			return isFiberConfigType(d.Type, fiber)
+		case *ast.ValueSpec:
+			if d.Type != nil {
+				return isFiberConfigType(d.Type, fiber)
+			}
+			for i, n := range d.Names {
+				if n.Name == e.Name && i < len(d.Values) {
+					return isFiberConfigDepth(d.Values[i], fiber, depth+1)
+				}
+			}
+		case *ast.AssignStmt:
+			if len(d.Lhs) != len(d.Rhs) {
+				return false
+			}
+			for i, l := range d.Lhs {
+				if id, ok := l.(*ast.Ident); ok && id.Name == e.Name {
+					return isFiberConfigDepth(d.Rhs[i], fiber, depth+1)
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isFiberConfigType(t ast.Expr, fiber string) bool {
+	if star, ok := t.(*ast.StarExpr); ok {
+		t = star.X
+	}
+	return isPkgSelector(t, fiber, "Config")
 }
 
 func (s *sourceEdits) offset(pos token.Pos) int {
@@ -118,7 +193,7 @@ func (s *sourceEdits) fiberName() (string, bool) {
 }
 
 // noteAbove puts note on a line of its own above the line n starts on, with the indentation
-// of that line, unless the line above holds it already.
+// of that line, unless one of the comment lines right above holds it already.
 func (s *sourceEdits) noteAbove(n ast.Node, note string) {
 	at := s.offset(n.Pos())
 	lineStart := strings.LastIndexByte(s.content[:at], '\n') + 1
@@ -126,11 +201,17 @@ func (s *sourceEdits) noteAbove(n ast.Node, note string) {
 	for indentEnd < len(s.content) && (s.content[indentEnd] == ' ' || s.content[indentEnd] == '\t') {
 		indentEnd++
 	}
-	if lineStart > 0 {
-		prevStart := strings.LastIndexByte(s.content[:lineStart-1], '\n') + 1
-		if strings.TrimSpace(s.content[prevStart:lineStart-1]) == note {
+	// The comment lines right above hold the notes put there before.
+	for end := lineStart; end > 0; {
+		prevStart := strings.LastIndexByte(s.content[:end-1], '\n') + 1
+		line := strings.TrimSpace(s.content[prevStart : end-1])
+		if line == note {
 			return
 		}
+		if !strings.HasPrefix(line, "//") {
+			break
+		}
+		end = prevStart
 	}
 	s.insertAt(s.file.FileStart+token.Pos(lineStart), s.content[lineStart:indentEnd]+note+"\n")
 }
