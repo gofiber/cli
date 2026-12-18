@@ -75,6 +75,7 @@ var Migrations = []Migration{
 			v3migrations.MigrateAppTestConfig,
 			v3migrations.MigrateMiddlewareLocals,
 			v3migrations.MigrateFilesystemMiddleware,
+			v3migrations.MigrateFaviconConfig,
 			v3migrations.MigrateLimiterConfig,
 			v3migrations.MigrateEncryptcookieConfig,
 			v3migrations.MigrateCacheConfig,
