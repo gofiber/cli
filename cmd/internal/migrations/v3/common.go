@@ -527,31 +527,86 @@ func isFiberCtx(src, ident string) bool {
 }
 
 func addImport(content, path string) string {
-	imp := fmt.Sprintf("%q", path)
-	if strings.Contains(content, imp) {
+	return addImportSpec(content, "", path)
+}
+
+// addImportSpec adds an import of path, under name unless it is "", to the imports of
+// content: in an import block, next to the import that shares the most leading elements of
+// its path, or after the imports of the standard library for one of it, so that the import
+// joins the group it belongs to.
+func addImportSpec(content, name, path string) string {
+	spec := strconv.Quote(path)
+	if strings.Contains(content, spec) {
 		return content
+	}
+	if name != "" {
+		spec = name + " " + spec
 	}
 
 	if idx := strings.Index(content, "import (\n"); idx != -1 {
-		idx += len("import (\n")
-		return content[:idx] + "\t" + imp + "\n" + content[idx:]
+		blockStart := idx + len("import (\n")
+		blockLen := strings.Index(content[blockStart:], "\n)")
+		if blockLen < 0 {
+			return content
+		}
+		block := content[blockStart : blockStart+blockLen]
+		lines := strings.Split(block, "\n")
+		stdlib := !strings.Contains(strings.Split(path, "/")[0], ".")
+		best, bestLen, lastStd := -1, 0, -1
+		for i, l := range lines {
+			m := importLinePath.FindStringSubmatch(l)
+			if m == nil {
+				continue
+			}
+			if !strings.Contains(strings.Split(m[1], "/")[0], ".") {
+				lastStd = i
+			}
+			if n := commonPathElems(m[1], path); n > 0 && n >= bestLen {
+				best, bestLen = i, n
+			}
+		}
+		var out []string
+		switch {
+		case best >= 0:
+			out = slices.Insert(lines, best+1, "\t"+spec)
+		case stdlib && lastStd >= 0:
+			out = slices.Insert(lines, lastStd+1, "\t"+spec)
+		case stdlib:
+			out = slices.Insert(lines, 0, "\t"+spec)
+		default:
+			out = append(lines, "", "\t"+spec) //nolint:gocritic // a new group at the end of the block
+		}
+		return content[:blockStart] + strings.Join(out, "\n") + content[blockStart+blockLen:]
 	}
 
 	re := regexp.MustCompile(`(?m)^import\s+[^\(\n]+`)
 	if loc := re.FindStringIndex(content); loc != nil {
 		existing := strings.TrimSpace(content[loc[0]:loc[1]])
 		existing = strings.TrimPrefix(existing, "import")
-		block := "import (\n\t" + existing + "\n\t" + imp + "\n)"
+		block := "import (\n\t" + strings.TrimSpace(existing) + "\n\t" + spec + "\n)"
 		return content[:loc[0]] + block + content[loc[1]:]
 	}
 
 	rePkg := regexp.MustCompile(`(?m)^package\s+\w+`)
 	if loc := rePkg.FindStringIndex(content); loc != nil {
 		insert := loc[1]
-		return content[:insert] + "\n\nimport " + imp + "\n" + content[insert:]
+		return content[:insert] + "\n\nimport " + spec + "\n" + content[insert:]
 	}
 
 	return content
+}
+
+// importLinePath matches a line of an import block and the path it imports.
+var importLinePath = regexp.MustCompile(`^\s*(?:[\w.]+\s+)?"([^"]+)"`)
+
+// commonPathElems returns the number of leading elements two import paths share.
+func commonPathElems(a, b string) int {
+	as, bs := strings.Split(a, "/"), strings.Split(b, "/")
+	n := 0
+	for n < len(as) && n < len(bs) && as[n] == bs[n] {
+		n++
+	}
+	return n
 }
 
 // GetBaseIdent recursively resolves an expression to its base identifier.

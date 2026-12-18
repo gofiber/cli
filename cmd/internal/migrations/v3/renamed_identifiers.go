@@ -169,7 +169,7 @@ func (r *identifierRenamer) call(call *ast.CallExpr) {
 	case r.is(sel.X, r.fiber) && sel.Sel.Name == "IndexRune":
 		name := r.strings
 		if name == "" {
-			name = "strings"
+			name = pkgStrings
 			r.needsStrings = true
 		}
 		r.src.replace(sel, name+".ContainsRune")

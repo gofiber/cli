@@ -13,6 +13,7 @@ import (
 // The names of the functions of Fiber that more than one migration looks for.
 const (
 	funcNew        = "New"
+	funcGet        = "Get"
 	methodSendFile = "SendFile"
 )
 
@@ -22,10 +23,18 @@ const defaultFiberName = "fiber"
 // typeConfig is the name of the config type of Fiber and of its middlewares.
 const typeConfig = "Config"
 
-// The predeclared constants that migrations compare values with.
+// The predeclared identifiers that migrations compare values with.
 const (
 	identTrue  = "true"
 	identFalse = "false"
+	identNil   = "nil"
+)
+
+// The names of the packages that migrations add imports of.
+const (
+	pkgStrings = "strings"
+	pkgTLS     = "tls"
+	pkgClient  = "client"
 )
 
 // textEdit replaces content[start:end] with text.

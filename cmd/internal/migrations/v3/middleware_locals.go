@@ -262,7 +262,7 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 	// middleware set the value, which the function says with its zero value.
 	missing := `""`
 	if lv.pointer {
-		missing = "nil"
+		missing = identNil
 	}
 	commaOK := false
 	switch p := parents[ta].(type) {

@@ -74,7 +74,7 @@ func migrateUtilsContent(content string) string {
 	stringsName := src.importName(stringsPath)
 	needStrings := false
 	if stringsName == "" {
-		stringsName = "strings"
+		stringsName = pkgStrings
 	}
 	requireName := src.importName(testifyRequire)
 	needRequire := false
