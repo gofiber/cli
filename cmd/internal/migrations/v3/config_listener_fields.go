@@ -26,21 +26,47 @@ var listenerFields = []struct{ old, v3 string }{
 
 var testingPath = regexp.MustCompile(`^testing$`)
 
-// listenerSetting is one field of fiber.ListenConfig, with its value as written.
+// listenerSetting is one field of fiber.ListenConfig, with its value as written. A value
+// that is a constant of Fiber, such as fiber.NetworkTCP4, keeps the constant's name apart,
+// so that it is written with the name the file it goes to gives Fiber.
 type listenerSetting struct {
 	field, value string
+	fiberConst   string
+	portable     bool
 }
 
-func (l listenerSetting) String() string { return l.field + ": " + l.value }
+func (l listenerSetting) String() string { return l.render("") }
+
+// render writes the setting for a file that names Fiber fiber, or "" to keep the value as
+// written.
+func (l listenerSetting) render(fiber string) string {
+	if l.fiberConst != "" && fiber != "" {
+		return l.field + ": " + fiber + "." + l.fiberConst
+	}
+	return l.field + ": " + l.value
+}
 
 type listenerSettings []listenerSetting
 
-func (l listenerSettings) String() string {
+func (l listenerSettings) String() string { return l.render("") }
+
+func (l listenerSettings) render(fiber string) string {
 	parts := make([]string, len(l))
 	for i, s := range l {
-		parts[i] = s.String()
+		parts[i] = s.render(fiber)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// portable reports whether every value means the same in another function or file: a
+// literal, true or false, or a constant of Fiber.
+func (l listenerSettings) portable() bool {
+	for _, s := range l {
+		if !s.portable {
+			return false
+		}
+	}
+	return true
 }
 
 // listenerSite is a fiber.Config literal with listener fields, and the app made from it.
@@ -93,7 +119,9 @@ const (
 func (g *listenerGroup) action() (orphanAction, listenerSettings) {
 	if len(g.orphans) == 1 && len(g.receivers) == 1 {
 		for _, s := range g.orphans {
-			return orphanApply, s
+			if s.portable() {
+				return orphanApply, s
+			}
 		}
 	}
 	if len(g.receivers) > 0 {
@@ -231,7 +259,7 @@ func (f *listenerFile) applyListenSettings(call *ast.CallExpr, cfg *ast.Composit
 		if len(call.Args) != 1 {
 			return false
 		}
-		f.src.insertAt(call.Args[0].End(), ", "+fiber+".ListenConfig{"+settings.String()+"}")
+		f.src.insertAt(call.Args[0].End(), ", "+fiber+".ListenConfig{"+settings.render(fiber)+"}")
 		return true
 	}
 	present := map[string]bool{}
@@ -251,7 +279,7 @@ func (f *listenerFile) applyListenSettings(call *ast.CallExpr, cfg *ast.Composit
 	if len(add) == 0 {
 		return false
 	}
-	text := add.String()
+	text := add.render(fiber)
 	if len(cfg.Elts) > 0 {
 		if start, end, own := f.src.ownsLine(cfg.Elts[len(cfg.Elts)-1]); own {
 			// A literal written over several lines gets a line of its own for each.
@@ -262,7 +290,7 @@ func (f *listenerFile) applyListenSettings(call *ast.CallExpr, cfg *ast.Composit
 			indent := f.src.content[start:indentEnd]
 			var b strings.Builder
 			for _, s := range add {
-				b.WriteString(indent + s.String() + ",\n") //nolint:errcheck // strings.Builder.WriteString never fails
+				b.WriteString(indent + s.render(fiber) + ",\n") //nolint:errcheck // strings.Builder.WriteString never fails
 			}
 			f.src.insertAt(f.src.file.FileStart+token.Pos(end), b.String())
 			return false
@@ -390,7 +418,7 @@ func analyzeListenerFile(content string) *listenerFile {
 // nil for a literal without listener fields.
 func (f *listenerFile) site(lit *ast.CompositeLit, parents map[ast.Node]ast.Node, enclosingFunc func(ast.Node) ast.Node) *listenerSite {
 	s := &listenerSite{lit: lit, dropped: map[int]string{}}
-	byField := map[string]string{}
+	byField := map[string]ast.Expr{}
 	for i, e := range lit.Elts {
 		kv, ok := e.(*ast.KeyValueExpr)
 		if !ok {
@@ -403,7 +431,7 @@ func (f *listenerFile) site(lit *ast.CompositeLit, parents map[ast.Node]ast.Node
 		for _, lf := range listenerFields {
 			if key.Name == lf.old {
 				s.dropped[i] = lf.old
-				byField[lf.old] = f.src.text(kv.Value)
+				byField[lf.old] = kv.Value
 			}
 		}
 	}
@@ -411,9 +439,22 @@ func (f *listenerFile) site(lit *ast.CompositeLit, parents map[ast.Node]ast.Node
 		return nil
 	}
 	for _, lf := range listenerFields {
-		if v, ok := byField[lf.old]; ok {
-			s.settings = append(s.settings, listenerSetting{field: lf.v3, value: v})
+		v, ok := byField[lf.old]
+		if !ok {
+			continue
 		}
+		set := listenerSetting{field: lf.v3, value: f.src.text(v)}
+		switch v := v.(type) {
+		case *ast.BasicLit:
+			set.portable = true
+		case *ast.Ident:
+			set.portable = v.Name == identTrue || v.Name == identFalse
+		case *ast.SelectorExpr:
+			if isPkgSelector(v, f.fiber, v.Sel.Name) {
+				set.portable, set.fiberConst = true, v.Sel.Name
+			}
+		}
+		s.settings = append(s.settings, set)
 	}
 
 	// The call of fiber.New that makes the app: the literal is its argument, or the

@@ -549,3 +549,66 @@ func main() {
 	assert.Contains(t, content, "\tlog.Fatal(app.Listen(\":3000\", fiber.ListenConfig{EnablePrefork: true}))\n")
 	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3\"\n")
 }
+
+// Settings reach a Listen in another function only when their values mean the same there:
+// a literal or a constant of Fiber, written with the name that file gives Fiber. A value
+// such as a field of a parameter is left as a note.
+func Test_MigrateConfigListenerFields_PortableValues(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	apps := filepath.Join(dir, "apps.go")
+	require.NoError(t, os.WriteFile(apps, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+type settings struct{ Prefork bool }
+
+func newAPI() *fiber.App {
+	return fiber.New(fiber.Config{Network: fiber.NetworkTCP4, DisableStartupMessage: true})
+}
+`), 0o600))
+	main := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(`package main
+
+import f "github.com/gofiber/fiber/v3"
+
+var _ f.Map
+
+func main() {
+	_ = newAPI().Listen(":3000")
+}
+`), 0o600))
+
+	other := t.TempDir()
+	adminApps := filepath.Join(other, "apps.go")
+	require.NoError(t, os.WriteFile(adminApps, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+type settings struct{ Prefork bool }
+
+func newAdmin(cfg settings) *fiber.App {
+	return fiber.New(fiber.Config{
+		Prefork: cfg.Prefork,
+	})
+}
+`), 0o600))
+	adminMain := filepath.Join(other, "main.go")
+	require.NoError(t, os.WriteFile(adminMain, []byte(`package main
+
+func main() {
+	_ = newAdmin(settings{Prefork: true}).Listen(":9000")
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), other, nil, nil))
+
+	assert.Contains(t, readFile(t, apps), "\treturn fiber.New(fiber.Config{})\n")
+	assert.Contains(t, readFile(t, main), "\t_ = newAPI().Listen(\":3000\", f.ListenConfig{ListenerNetwork: f.NetworkTCP4, DisableStartupMessage: true})\n")
+	assert.Contains(t, readFile(t, adminApps),
+		"\t\t// TODO: migrate Prefork: cfg.Prefork (EnablePrefork: cfg.Prefork in the fiber.ListenConfig of this app's Listen)\n")
+	assert.Contains(t, readFile(t, adminMain), "\t_ = newAdmin(settings{Prefork: true}).Listen(\":9000\")\n")
+}
