@@ -2,6 +2,7 @@ package v3
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,8 +14,13 @@ import (
 )
 
 func MigrateStaticRoutes(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		if !importsFiber(content) {
+	dirs, err := fiberPackages(cwd)
+	if err != nil {
+		return err
+	}
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		// another type may have a method Static too
+		if !dirs[filepath.Dir(rel)] {
 			return content
 		}
 		re := regexp.MustCompile(`\.Static\(\s*("[^"]*")\s*,\s*("[^"]*")(?:,\s*([^)]*))?\)`)

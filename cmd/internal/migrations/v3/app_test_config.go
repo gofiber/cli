@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,7 +21,18 @@ var timePath = regexp.MustCompile(`^time$`)
 // fiber.TestConfig it takes in v3. A timeout of -1, which v2 read as none, is a TestConfig
 // without one; any other keeps failing the test when the app answers too late, as v2 did.
 func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, migrateAppTestContent)
+	dirs, err := fiberPackages(cwd)
+	if err != nil {
+		return err
+	}
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		// a test of an app is in a package of Fiber, or imports httptest for its requests;
+		// another type may have a method Test too
+		if !dirs[filepath.Dir(rel)] && !strings.Contains(content, `"net/http/httptest"`) {
+			return content
+		}
+		return migrateAppTestContent(content)
+	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate app.Test calls: %w", err)
 	}
@@ -33,9 +45,7 @@ func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) 
 }
 
 func migrateAppTestContent(content string) string {
-	// a test of an app imports Fiber, or httptest for its requests; another type may have a
-	// method Test too
-	if !strings.Contains(content, ".Test(") || (!importsFiber(content) && !strings.Contains(content, `"net/http/httptest"`)) {
+	if !strings.Contains(content, ".Test(") {
 		return content
 	}
 	src, ok := parseForEdits(content)

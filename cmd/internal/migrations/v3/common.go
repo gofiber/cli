@@ -3,10 +3,13 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gofiber/cli/cmd/internal"
 )
 
 var (
@@ -513,6 +516,22 @@ var reFiberImport = regexp.MustCompile(`"github\.com/gofiber/fiber/v\d+"`)
 // such a file.
 func importsFiber(src string) bool {
 	return reFiberImport.MatchString(src)
+}
+
+// fiberPackages returns the directories under cwd that hold a Go file that imports Fiber
+// itself: a file of such a package may use an app of Fiber that another file of it made,
+// without importing Fiber.
+func fiberPackages(cwd string) (map[string]bool, error) {
+	dirs := map[string]bool{}
+	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		if importsFiber(content) {
+			dirs[filepath.Dir(rel)] = true
+		}
+		return content
+	}); err != nil {
+		return nil, fmt.Errorf("find the packages that import fiber: %w", err)
+	}
+	return dirs, nil
 }
 
 // reFiberImportName matches an import of Fiber under a name of its own.
