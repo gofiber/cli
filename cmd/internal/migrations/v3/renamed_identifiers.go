@@ -3,6 +3,7 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"go/token"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,8 +33,21 @@ var (
 var renamedIdentifierHints = []string{
 	"ConstraintGuid", "HeaderFeaturePolicy", "IndexRune", "GenerateKey(", "DefaultLivenessEndpoint",
 	"DefaultReadinessEndpoint", "HealthChecker", "LimiterHandler", "FixedWindow", "SlidingWindow",
-	"ChartJsURL", "TlsConfig", ".Format(", `middleware/proxy"`,
+	"ChartJsURL", "TlsConfig", ".Format(", `middleware/proxy"`, "SetParserDecoder", typeParserConfig,
+	typeParserType, ".Range(",
 }
+
+// The types of the config of SetParserDecoder.
+const (
+	typeParserConfig = "ParserConfig"
+	typeParserType   = "ParserType"
+)
+
+// binderPath is the import path of the package of v3 that SetParserDecoder moved to.
+const binderPath = "github.com/gofiber/fiber/v3/binder"
+
+// parserAliasNote is put above the SetAliasTag of a ParserConfig, which v3 ignores.
+const parserAliasNote = "// TODO: v3 ignores SetAliasTag: each binder decodes with the tag of its own source"
 
 // MigrateRenamedIdentifiers changes the identifiers of Fiber's packages that v3 renamed or
 // removed, where the new spelling is mechanical. Each is found through the import of its
@@ -52,6 +66,8 @@ var renamedIdentifierHints = []string{
 //     of the monitor config is ChartJSURL, and the TlsConfig of the proxy config is TLSConfig.
 //   - c.Format(body) of a context, which negotiated the content type of the body in v2, is
 //     c.AutoFormat(body): Format takes ResFmt handlers in v3.
+//   - fiber.SetParserDecoder, ParserConfig and ParserType are in the binder package, whose
+//     ParserType spells its Customtype CustomType, and c.Range takes an int64.
 func MigrateRenamedIdentifiers(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, migrateRenamedIdentifiersContent)
 	if err != nil {
@@ -84,6 +100,7 @@ func migrateRenamedIdentifiersContent(content string) string {
 		limiter:     src.importName(renameLimiterPath),
 		proxy:       src.importName(renameProxyPath),
 		monitor:     src.importName(renameMonitorPath),
+		binder:      src.importName(regexp.MustCompile(`^` + regexp.QuoteMeta(binderPath) + `$`)),
 	}
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -101,6 +118,9 @@ func migrateRenamedIdentifiersContent(content string) string {
 	if r.needsStrings && out != content {
 		out = addImport(out, "strings")
 	}
+	if r.needsBinder && out != content {
+		out = addImport(out, binderPath)
+	}
 	return out
 }
 
@@ -110,10 +130,23 @@ type identifierRenamer struct {
 	src     *sourceEdits
 	content string
 
-	fiber, strings, encrypt, healthcheck, limiter, proxy, monitor string
+	fiber, strings, encrypt, healthcheck, limiter, proxy, monitor, binder string
 
 	// needsStrings says a call was turned into one of strings, which the file does not import.
 	needsStrings bool
+	// needsBinder says an identifier was moved to the binder package, which the file does
+	// not import.
+	needsBinder bool
+}
+
+// binderName returns the name the file gives the binder package, which it imports when it
+// does not yet.
+func (r *identifierRenamer) binderName() string {
+	if r.binder != "" {
+		return r.binder
+	}
+	r.needsBinder = true
+	return "binder"
 }
 
 // is reports whether e names the package the file knows as name.
@@ -131,6 +164,8 @@ func (r *identifierRenamer) selector(sel *ast.SelectorExpr) {
 			r.src.replace(sel.Sel, "ConstraintGUID")
 		case "HeaderFeaturePolicy":
 			r.src.replace(sel, `"Feature-Policy"`)
+		case "SetParserDecoder", typeParserConfig, typeParserType:
+			r.src.replace(sel.X, r.binderName())
 		}
 	case r.is(sel.X, r.healthcheck):
 		switch sel.Sel.Name {
@@ -182,7 +217,26 @@ func (r *identifierRenamer) call(call *ast.CallExpr) {
 		}
 	case sel.Sel.Name == "Format" && len(call.Args) == 1 && r.isCtx(sel.X) && !isResFmt(call.Args[0]):
 		r.src.replace(sel.Sel, "AutoFormat")
+	case sel.Sel.Name == "Range" && len(call.Args) == 1 && r.isCtx(sel.X) && !isInt64(call.Args[0]):
+		r.src.replace(call.Args[0], "int64("+r.src.text(call.Args[0])+")")
 	}
+}
+
+// isInt64 reports whether e is an int64 without a conversion: an integer literal, which is
+// an untyped constant, or a conversion to int64.
+func isInt64(e ast.Expr) bool {
+	switch v := e.(type) {
+	case *ast.BasicLit:
+		return v.Kind == token.INT
+	case *ast.UnaryExpr:
+		return isInt64(v.X)
+	case *ast.ParenExpr:
+		return isInt64(v.X)
+	case *ast.CallExpr:
+		fn, ok := v.Fun.(*ast.Ident)
+		return ok && fn.Name == "int64"
+	}
+	return false
 }
 
 // isWindow reports whether e is a limiter.FixedWindow{} or limiter.SlidingWindow{} literal.
@@ -219,6 +273,9 @@ func isResFmt(e ast.Expr) bool {
 
 // literal renames the fields of the monitor and the proxy config that v3 spells differently.
 func (r *identifierRenamer) literal(lit *ast.CompositeLit) {
+	if r.parserLiteral(lit) {
+		return
+	}
 	typ, ok := lit.Type.(*ast.SelectorExpr)
 	if !ok || typ.Sel.Name != "Config" {
 		return
@@ -234,6 +291,55 @@ func (r *identifierRenamer) literal(lit *ast.CompositeLit) {
 		return
 	}
 
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if key, ok := kv.Key.(*ast.Ident); ok && key.Name == from {
+				r.src.replace(key, to)
+			}
+		}
+	}
+}
+
+// parserLiteral renames the Customtype of a ParserType, which the binder of v3 spells
+// CustomType, and puts a note above the SetAliasTag of a ParserConfig, which v3 ignores. It
+// reports whether lit is one of them, or a list of ParserType.
+func (r *identifierRenamer) parserLiteral(lit *ast.CompositeLit) bool {
+	switch t := lit.Type.(type) {
+	case *ast.SelectorExpr:
+		if !r.is(t.X, r.fiber) {
+			return false
+		}
+		switch t.Sel.Name {
+		case typeParserType:
+			r.renameKey(lit, "Customtype", "CustomType")
+			return true
+		case typeParserConfig:
+			for _, elt := range lit.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "SetAliasTag" {
+						r.src.noteAbove(elt, parserAliasNote)
+					}
+				}
+			}
+			return true
+		}
+	case *ast.ArrayType:
+		elt, ok := t.Elt.(*ast.SelectorExpr)
+		if !ok || !r.is(elt.X, r.fiber) || elt.Sel.Name != typeParserType {
+			return false
+		}
+		for _, e := range lit.Elts {
+			if inner, ok := e.(*ast.CompositeLit); ok && inner.Type == nil {
+				r.renameKey(inner, "Customtype", "CustomType")
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// renameKey renames the field from of a keyed literal to.
+func (r *identifierRenamer) renameKey(lit *ast.CompositeLit, from, to string) {
 	for _, elt := range lit.Elts {
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			if key, ok := kv.Key.(*ast.Ident); ok && key.Name == from {
