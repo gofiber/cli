@@ -22,6 +22,7 @@ type defaultNote struct {
 
 // The names of the middlewares and the fields that more than one migration names.
 const (
+	mwCache         = "cache"
 	mwCSRF          = "csrf"
 	mwRequestID     = "requestid"
 	fieldExpiration = "Expiration"
@@ -37,12 +38,16 @@ var defaultNotes = []defaultNote{
 		note: "// TODO: v3 ends a CSRF token after 30 minutes without a request, where v2 kept it for 1 hour: set IdleTimeout to keep it longer",
 	},
 	{
-		mw: "cache", fn: funcNew, fields: []string{fieldExpiration, "ExpirationGenerator"},
+		mw: mwCache, fn: funcNew, fields: []string{fieldExpiration, "ExpirationGenerator"},
 		note: "// TODO: v3 caches a response for 5 minutes by default, where v2 cached it for 1 minute: set Expiration to keep 1 minute",
 	},
 	{
-		mw: "cache", fn: funcNew, fields: []string{"KeyGenerator"},
+		mw: mwCache, fn: funcNew, fields: []string{"KeyGenerator"},
 		note: "// TODO: v3 keys the cache by the path, the query and the Accept headers by default, where v2 keyed it by the path alone",
+	},
+	{
+		mw: mwCache, fn: funcNew, fields: []string{"DisableCacheControl", "CacheControl"},
+		note: "// TODO: v3 sends a Cache-Control header with a cached response by default, where v2 sent none: set DisableCacheControl to keep it out",
 	},
 	{
 		mw: "logger", fn: funcNew, fields: []string{"Format"},
@@ -52,6 +57,11 @@ var defaultNotes = []defaultNote{
 	{
 		mw: "envvar", fn: funcNew, fields: []string{"ExportVars"},
 		note: "// TODO: v3 exports only the variables of ExportVars, where v2 exported every variable: set ExportVars to keep them",
+	},
+	{
+		// no config keeps the cookies of v2
+		mw: "encryptcookie", fn: funcNew,
+		note: "// TODO: v3 binds an encrypted cookie to its name: the cookies that v2 encrypted do not decrypt",
 	},
 	{
 		mw: mwRequestID, fn: funcNew, fields: []string{"Generator"},
