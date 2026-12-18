@@ -2,7 +2,7 @@ package v3
 
 import (
 	"fmt"
-	"regexp"
+	"go/ast"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -12,19 +12,7 @@ import (
 )
 
 func MigrateLimiterConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		name := middlewareImportName(content, "limiter")
-		if name == "" {
-			return content
-		}
-		reConfig := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\.Config{[^}]*}`)
-		return reConfig.ReplaceAllStringFunc(content, func(s string) string {
-			s = strings.ReplaceAll(s, "Duration:", "Expiration:")
-			s = strings.ReplaceAll(s, "Store:", "Storage:")
-			s = strings.ReplaceAll(s, "Key:", "KeyGenerator:")
-			return s
-		})
-	})
+	changed, err := internal.ChangeFileContent(cwd, migrateLimiterContent)
 	if err != nil {
 		return fmt.Errorf("failed to migrate limiter configs: %w", err)
 	}
@@ -34,4 +22,51 @@ func MigrateLimiterConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) 
 
 	cmd.Println("Migrating limiter middleware configs")
 	return nil
+}
+
+// limiterRenames are the fields of the limiter config of v2 that v3 spells otherwise.
+var limiterRenames = map[string]string{
+	"Duration": "Expiration",
+	"Store":    "Storage",
+	"Key":      "KeyGenerator",
+}
+
+// migrateLimiterContent renames the fields of the configs of the limiter middleware, found on
+// the syntax tree; a field whose new name the config sets already is left alone.
+func migrateLimiterContent(content string) string {
+	if !strings.Contains(content, "limiter") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	name := src.importName(middlewarePath("limiter"))
+	if name == "" {
+		return content
+	}
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || !isPkgSelector(lit.Type, name, typeConfig) {
+			return true
+		}
+		fields := configFields(lit)
+		for _, e := range lit.Elts {
+			kv, ok := e.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			if to, ok := limiterRenames[key.Name]; ok {
+				if _, set := fields[to]; !set {
+					src.replace(key, to)
+				}
+			}
+		}
+		return true
+	})
+	return src.apply()
 }
