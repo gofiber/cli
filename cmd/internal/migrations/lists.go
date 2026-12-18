@@ -59,6 +59,7 @@ var Migrations = []Migration{
 			// listener settings of the app's config then join.
 			v3migrations.MigrateListenMethods,
 			v3migrations.MigrateConfigListenerFields,
+			v3migrations.MigrateAppConfigFields,
 			v3migrations.MigrateListenerCallbacks,
 			v3migrations.MigrateShutdownHook,
 			v3migrations.MigrateContextMethods,
