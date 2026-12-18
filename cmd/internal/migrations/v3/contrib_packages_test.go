@@ -493,3 +493,53 @@ require github.com/gofiber/contrib/v3/session v1.2.3`
 	assert.Equal(t, firstMod, secondMod)
 	assert.Empty(t, buf.String())
 }
+
+// A renamed module of contrib has a new package name in v3: fiberzap is zap, otelfiber is otel.
+// An import without a name keeps the name of the package of v2, so the code that names it still
+// compiles, and goimports does not take the import of v3 away and put the module of v2 back.
+func Test_MigrateContribPackages_RenameKeepsPackageName(t *testing.T) {
+	dir := t.TempDir()
+
+	restore := v3.SetContribV3VersionFetcher(func(string) (string, error) {
+		return "v1.0.0", nil
+	})
+	t.Cleanup(restore)
+
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/contrib/fiberzap/v2"
+	"github.com/gofiber/contrib/otelfiber"
+	"github.com/gofiber/contrib/otelfiber/example"
+	sentry "github.com/gofiber/contrib/fibersentry"
+	_ "github.com/gofiber/contrib/fiberzerolog"
+	"github.com/gofiber/contrib/websocket"
+	"go.uber.org/zap"
+)
+
+var _ = fiberzap.New
+var _ = otelfiber.Middleware
+var _ = example.Run
+var _ = sentry.New
+var _ = websocket.New
+var _ = zap.NewNop
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `fiberzap "github.com/gofiber/contrib/v3/zap"`)
+	assert.Contains(t, content, `otelfiber "github.com/gofiber/contrib/v3/otel"`)
+	assert.Contains(t, content, "\t\"github.com/gofiber/contrib/v3/otel/example\"\n")
+	assert.Contains(t, content, `sentry "github.com/gofiber/contrib/v3/sentry"`)
+	assert.Contains(t, content, `_ "github.com/gofiber/contrib/v3/zerolog"`)
+	assert.Contains(t, content, "\t\"github.com/gofiber/contrib/v3/websocket\"\n")
+	assert.Contains(t, content, "\t\"go.uber.org/zap\"\n")
+	assert.Contains(t, buf.String(), "Migrating contrib packages")
+
+	// once the import has its name, a second run leaves the file as it is
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}

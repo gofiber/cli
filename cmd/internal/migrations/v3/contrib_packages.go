@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -28,6 +29,7 @@ const (
 // github.com/gofiber/contrib to use the v3 module path.
 func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changedImports, err := internal.ChangeFileContent(cwd, func(content string) string {
+		content = keepContribPackageNames(content)
 		content = contribImportRe.ReplaceAllStringFunc(content, func(match string) string {
 			sub := contribImportRe.FindStringSubmatch(match)
 			if len(sub) != 3 {
@@ -122,6 +124,42 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 
 	cmd.Println("Migrating contrib packages")
 	return nil
+}
+
+// keepContribPackageNames names the import of a renamed module of contrib after its package of
+// v2, which is the name of the module of v2: the package of github.com/gofiber/contrib/fiberzap
+// is fiberzap, and the one of github.com/gofiber/contrib/v3/zap is zap. Only the import of the
+// module itself gets a name; a package inside the module keeps its name.
+func keepContribPackageNames(content string) string {
+	if !strings.Contains(content, contribPrefix) {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+
+	for _, spec := range src.file.Imports {
+		if spec.Name != nil {
+			continue
+		}
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		rest, found := strings.CutPrefix(path, contribPrefix)
+		if !found || hasVersionPrefix(rest) {
+			continue
+		}
+		renamed := internal.NormalizeContribModule(rest)
+		if renamed == rest || strings.Contains(renamed, "/") {
+			continue
+		}
+		legacy, _, _ := strings.Cut(rest, "/")
+		src.insertAt(spec.Path.Pos(), legacy+" ")
+	}
+
+	return src.apply()
 }
 
 func hasVersionPrefix(rest string) bool {
