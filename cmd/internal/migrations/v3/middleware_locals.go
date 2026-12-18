@@ -76,19 +76,7 @@ func (lv *localsValue) name(src *sourceEdits) string {
 	if lv.pkg == "" {
 		return src.importName(lv.path)
 	}
-	for _, spec := range src.file.Imports {
-		path, err := strconv.Unquote(spec.Path.Value)
-		if err != nil || !lv.path.MatchString(path) {
-			continue
-		}
-		if spec.Name == nil {
-			return lv.pkg
-		}
-		if spec.Name.Name != "_" && spec.Name.Name != "." {
-			return spec.Name.Name
-		}
-	}
-	return ""
+	return src.importNameAs(lv.path, lv.pkg)
 }
 
 // readNote is put above a read of Locals that the middleware's value may be under, but whose

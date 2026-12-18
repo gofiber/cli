@@ -326,3 +326,140 @@ var _ = jwtware.Config{
 	assert.Equal(t, original, content)
 	assert.Empty(t, buf.String())
 }
+
+// The lookup of v2 cut the AuthScheme from the header only when the config set one, or set no
+// TokenLookup, where the scheme was Bearer; v3 reads a Bearer token unless told otherwise. So a
+// TokenLookup of its own reads the whole header, and an AuthScheme alone reads that scheme.
+func Test_MigrateJWTExtractor_Semantics(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	jwtware "github.com/gofiber/contrib/jwt"
+	"github.com/gofiber/fiber/v3"
+)
+
+var key = jwtware.SigningKey{Key: []byte("secret")}
+
+var raw = jwtware.New(jwtware.Config{
+	SigningKey:  key,
+	TokenLookup: "header:Authorization",
+})
+
+var scheme = jwtware.New(jwtware.Config{
+	SigningKey: key,
+	AuthScheme: "Token",
+})
+
+var custom = jwtware.New(jwtware.Config{
+	SigningKey:  key,
+	TokenLookup: "header:X-Token",
+})
+
+var customScheme = jwtware.New(jwtware.Config{
+	SigningKey:  key,
+	TokenLookup: "header:X-Token",
+	AuthScheme:  "Bearer",
+})
+
+var nested = jwtware.New(jwtware.Config{
+	SigningKey:  jwtware.SigningKey{JWTAlg: jwtware.HS256, Key: []byte("secret")},
+	TokenLookup: "query:token",
+	ErrorHandler: func(c fiber.Ctx, err error) error {
+		if err == jwtware.ErrJWTMissingOrMalformed {
+			return fiber.ErrBadRequest
+		}
+		return fiber.ErrUnauthorized
+	},
+})
+
+var inline = jwtware.New(jwtware.Config{SigningKey: key, AuthScheme: "Token"})
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateJWTExtractor(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.NotContains(t, content, "AuthScheme:")
+	assert.Contains(t, content, `var raw = jwtware.New(jwtware.Config{
+	SigningKey: key,
+	Extractor:  extractors.FromAuthHeader(""),
+})`)
+	assert.Contains(t, content, `var scheme = jwtware.New(jwtware.Config{
+	SigningKey: key,
+	Extractor:  extractors.FromAuthHeader("Token"),
+})`)
+	assert.Contains(t, content, `var custom = jwtware.New(jwtware.Config{
+	SigningKey: key,
+	Extractor:  extractors.FromHeader("X-Token"),
+})`)
+	assert.Contains(t, content, `var customScheme = jwtware.New(jwtware.Config{
+	SigningKey: key,
+	// TODO: migrate TokenLookup: "header:X-Token" with AuthScheme "Bearer": v2 cut the scheme from the header, which extractors.FromHeader does not
+})`)
+	assert.Contains(t, content, "\tExtractor:  extractors.FromQuery(\"token\"),\n")
+	assert.Contains(t, content, "if err == extractors.ErrNotFound {")
+	assert.Contains(t, content, `var inline = jwtware.New(jwtware.Config{SigningKey: key, Extractor: extractors.FromAuthHeader("Token")})`)
+	assert.Contains(t, content, `"github.com/gofiber/fiber/v3/extractors"`)
+	assert.Contains(t, buf.String(), "Migrating jwt middleware configs")
+
+	// a second run leaves the file as it is
+	require.NoError(t, v3.MigrateJWTExtractor(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
+
+// v3 passes the error of the Extractor to the ErrorHandler when the request has no token, and
+// never ErrMissingToken, which v2 called ErrJWTMissingOrMalformed and passed. A comparison with
+// it now compares with extractors.ErrNotFound; its message, which the default ErrorHandler
+// of v3 sends, comes from ErrMissingToken. A custom ErrorHandler gets a note.
+func Test_MigrateJWTExtractor_MissingTokenError(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"errors"
+
+	jwtware "github.com/gofiber/contrib/v3/jwt"
+	"github.com/gofiber/fiber/v3"
+)
+
+var mw = jwtware.New(jwtware.Config{
+	SigningKey: jwtware.SigningKey{Key: []byte("secret")},
+	ErrorHandler: func(c fiber.Ctx, err error) error {
+		if err.Error() == jwtware.ErrJWTMissingOrMalformed.Error() {
+			return fiber.ErrBadRequest
+		}
+		if errors.Is(err, jwtware.ErrJWTMissingOrMalformed) || err != jwtware.ErrJWTMissingOrMalformed {
+			return fiber.ErrUnauthorized
+		}
+		switch err {
+		case jwtware.ErrJWTMissingOrMalformed:
+			return fiber.ErrBadRequest
+		}
+		return nil
+	},
+})
+
+func message() string { return jwtware.ErrJWTMissingOrMalformed.Error() }
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateJWTExtractor(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t// TODO: v3 passes extractors.ErrNotFound to the ErrorHandler when the request has no token, where v2 passed jwtware.ErrJWTMissingOrMalformed\n\tErrorHandler: func(c fiber.Ctx, err error) error {\n")
+	assert.Contains(t, content, "if err.Error() == extractors.ErrNotFound.Error() {")
+	assert.Contains(t, content, "if errors.Is(err, extractors.ErrNotFound) || err != extractors.ErrNotFound {")
+	assert.Contains(t, content, "\tcase extractors.ErrNotFound:\n")
+	assert.Contains(t, content, "func message() string { return jwtware.ErrMissingToken.Error() }")
+	assert.Contains(t, content, `"github.com/gofiber/fiber/v3/extractors"`)
+
+	require.NoError(t, v3.MigrateJWTExtractor(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
