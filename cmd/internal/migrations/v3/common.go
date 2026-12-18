@@ -478,11 +478,32 @@ func commentEnd(src string, i int) int {
 	return len(src) - 1
 }
 
-// identHasType reports whether the identifier appears with the given type in the
-// source. The type comparison ignores whether the identifier is a pointer.
-func identHasType(src, ident, typ string) bool {
-	re := regexp.MustCompile(fmt.Sprintf(`\b%[1]s\s*\*?%[2]s\b`, regexp.QuoteMeta(ident), regexp.QuoteMeta(typ)))
+// identHasTypePattern reports whether the identifier is declared with a type that the
+// regular expression typ matches.
+func identHasTypePattern(src, ident, typ string) bool {
+	re := regexp.MustCompile(fmt.Sprintf(`\b%[1]s\s*\*?%[2]s\b`, regexp.QuoteMeta(ident), typ))
 	return re.MatchString(src)
+}
+
+// reFiberImportName matches an import of Fiber under a name of its own.
+var reFiberImportName = regexp.MustCompile(`(?m)^\s*(?:import\s+)?([A-Za-z_]\w*)\s+"github\.com/gofiber/fiber/v\d+"`)
+
+// fiberQualifier returns a regular expression of the names src gives Fiber: fiber, and the
+// name of an import of Fiber under another one.
+func fiberQualifier(src string) string {
+	names := []string{defaultFiberName}
+	for _, m := range reFiberImportName.FindAllStringSubmatch(src, -1) {
+		if m[1] != "_" && !slices.Contains(names, m[1]) {
+			names = append(names, m[1])
+		}
+	}
+	return "(?:" + strings.Join(names, "|") + ")"
+}
+
+// identHasFiberType reports whether the identifier is declared with the type typ of Fiber,
+// under any name src gives Fiber.
+func identHasFiberType(src, ident, typ string) bool {
+	return identHasTypePattern(src, ident, fiberQualifier(src)+`\.`+regexp.QuoteMeta(typ))
 }
 
 // identAssignedFrom reports whether the identifier is assigned from a function
@@ -494,15 +515,15 @@ func identAssignedFrom(src, ident, fnPattern string) bool {
 
 // isFiberApp reports whether ident references a Fiber application instance.
 func isFiberApp(src, ident string) bool {
-	if identHasType(src, ident, "fiber.App") {
+	if identHasFiberType(src, ident, "App") {
 		return true
 	}
-	return identAssignedFrom(src, ident, "fiber\\.New\\(")
+	return identAssignedFrom(src, ident, fiberQualifier(src)+`\.New\(`)
 }
 
 // isFiberGroup reports whether ident references a Fiber route group.
 func isFiberGroup(src, ident string) bool {
-	if identHasType(src, ident, "fiber.Group") {
+	if identHasFiberType(src, ident, "Group") {
 		return true
 	}
 	return identAssignedFrom(src, ident, "\\w+\\.Group\\(")
@@ -511,7 +532,7 @@ func isFiberGroup(src, ident string) bool {
 // isFiberRouter reports whether ident implements a Fiber routing interface or
 // is a concrete router such as an App or Group.
 func isFiberRouter(src, ident string) bool {
-	if identHasType(src, ident, "fiber.Router") || identHasType(src, ident, "fiber.Registering") {
+	if identHasFiberType(src, ident, "Router") || identHasFiberType(src, ident, "Registering") {
 		return true
 	}
 	return isFiberApp(src, ident) || isFiberGroup(src, ident)
@@ -519,7 +540,7 @@ func isFiberRouter(src, ident string) bool {
 
 // isFiberCtx reports whether ident references a Fiber request context.
 func isFiberCtx(src, ident string) bool {
-	return identHasType(src, ident, "fiber.Ctx")
+	return identHasFiberType(src, ident, "Ctx")
 }
 
 func addImport(content, path string) string {

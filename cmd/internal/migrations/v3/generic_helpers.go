@@ -85,23 +85,31 @@ func MigrateGenericHelpers(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
 		content = migrateParamsIntErrors(content)
 
+		// the helpers are functions of Fiber, under the name the file gives it
+		fiber := defaultFiberName
+		if src, ok := parseForEdits(content); ok {
+			if name := src.importName(renameFiberPath); name != "" {
+				fiber = name
+			}
+		}
+
 		assignReplacements := []struct {
 			re   *regexp.Regexp
 			repl string
 		}{
-			{reParamsIntAssign, "$1, $2 := fiber.Params[int]($3, $4), error(nil)"},
-			{reQueryIntAssign, "$1, $2 := fiber.Query[int]($3, $4), error(nil)"},
-			{reQueryFloatAssign, "$1, $2 := fiber.Query[float64]($3, $4), error(nil)"},
-			{reQueryBoolAssign, "$1, $2 := fiber.Query[bool]($3, $4), error(nil)"},
+			{reParamsIntAssign, "$1, $2 := " + fiber + ".Params[int]($3, $4), error(nil)"},
+			{reQueryIntAssign, "$1, $2 := " + fiber + ".Query[int]($3, $4), error(nil)"},
+			{reQueryFloatAssign, "$1, $2 := " + fiber + ".Query[float64]($3, $4), error(nil)"},
+			{reQueryBoolAssign, "$1, $2 := " + fiber + ".Query[bool]($3, $4), error(nil)"},
 		}
 		for _, r := range assignReplacements {
 			content = r.re.ReplaceAllString(content, r.repl)
 		}
 
-		content = reParamsInt.ReplaceAllString(content, "fiber.Params[int]($1, ")
-		content = reQueryInt.ReplaceAllString(content, "fiber.Query[int]($1, ")
-		content = reQueryFloat.ReplaceAllString(content, "fiber.Query[float64]($1, ")
-		content = reQueryBool.ReplaceAllString(content, "fiber.Query[bool]($1, ")
+		content = reParamsInt.ReplaceAllString(content, fiber+".Params[int]($1, ")
+		content = reQueryInt.ReplaceAllString(content, fiber+".Query[int]($1, ")
+		content = reQueryFloat.ReplaceAllString(content, fiber+".Query[float64]($1, ")
+		content = reQueryBool.ReplaceAllString(content, fiber+".Query[bool]($1, ")
 
 		return content
 	})
