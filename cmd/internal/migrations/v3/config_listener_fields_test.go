@@ -72,6 +72,9 @@ func newApp() *fiber.App {
         ViewsLayout: "layouts/main",
         Prefork:     true,
     })
+}
+func main() {
+    _ = newApp().Listen(":3000")
 }`)
 
 	var buf bytes.Buffer
@@ -329,4 +332,220 @@ func main() {
 	content2 := readFile(t, file2)
 	assert.Contains(t, content2, `app.Listen(":3000", fiber.ListenConfig{EnablePrefork: true})`)
 	assert.Contains(t, buf.String(), "Migrating listener related config fields")
+}
+
+// Each app keeps its own listener settings: those of one app never reach the Listen of
+// another, and a Network is not dropped.
+func Test_MigrateConfigListenerFields_TwoApps(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"net"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func api() error {
+	app := fiber.New(fiber.Config{Prefork: true, AppName: "api"})
+	return app.Listen(":3000")
+}
+
+func admin(ln net.Listener) error {
+	app := fiber.New(fiber.Config{
+		Network:               "unix",
+		DisableStartupMessage: true,
+	})
+	_ = app.Listener(ln)
+	return app.Listen("admin.sock")
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"net"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func api() error {
+	app := fiber.New(fiber.Config{AppName: "api"})
+	return app.Listen(":3000", fiber.ListenConfig{EnablePrefork: true})
+}
+
+func admin(ln net.Listener) error {
+	app := fiber.New(fiber.Config{})
+	_ = app.Listener(ln, fiber.ListenConfig{ListenerNetwork: "unix", DisableStartupMessage: true})
+	return app.Listen("admin.sock", fiber.ListenConfig{ListenerNetwork: "unix", DisableStartupMessage: true})
+}
+`, readFile(t, file))
+	assert.Equal(t, "Migrating listener related config fields\n", buf.String())
+}
+
+// A config held in a variable reaches the Listen of the app made from it.
+func Test_MigrateConfigListenerFields_ConfigVariable(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	cfg := fiber.Config{DisableStartupMessage: true}
+	app := fiber.New(cfg)
+	_ = app.Listen(":3000")
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	cfg := fiber.Config{}
+	app := fiber.New(cfg)
+	_ = app.Listen(":3000", fiber.ListenConfig{DisableStartupMessage: true})
+}
+`, readFile(t, file))
+}
+
+// The config of an app made in a test, which never listens, does not reach the Listen of
+// the app of the program; its fields are only dropped.
+func Test_MigrateConfigListenerFields_TestConfigStays(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	app := fiber.New()
+	_ = app.Listen(":3000")
+}
+`), 0o600))
+	test := filepath.Join(dir, "main_test.go")
+	require.NoError(t, os.WriteFile(test, []byte(`package main
+
+import (
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func TestApp(t *testing.T) {
+	app := fiber.New(fiber.Config{DisableStartupMessage: true, AppName: "test"})
+	_, _ = app.Test(httptest.NewRequest("GET", "/", nil))
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Contains(t, readFile(t, main), "\t_ = app.Listen(\":3000\")\n")
+	assert.Contains(t, readFile(t, test), "\tapp := fiber.New(fiber.Config{AppName: \"test\"})\n")
+}
+
+// When the configs of apps that are listened elsewhere disagree, nothing says which Listen
+// is whose: the settings are left as notes and the Listen calls as they were.
+func Test_MigrateConfigListenerFields_Ambiguous(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	apps := filepath.Join(dir, "apps.go")
+	require.NoError(t, os.WriteFile(apps, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newAPI() *fiber.App {
+	return fiber.New(fiber.Config{
+		Prefork: true,
+	})
+}
+
+func newAdmin() *fiber.App {
+	return fiber.New(fiber.Config{
+		DisableStartupMessage: true,
+	})
+}
+`), 0o600))
+	main := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(`package main
+
+func main() {
+	go newAdmin().Listen(":9000")
+	_ = newAPI().Listen(":3000")
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newAPI() *fiber.App {
+	return fiber.New(fiber.Config{
+		// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)
+	})
+}
+
+func newAdmin() *fiber.App {
+	return fiber.New(fiber.Config{
+		// TODO: migrate DisableStartupMessage: true (DisableStartupMessage: true in the fiber.ListenConfig of this app's Listen)
+	})
+}
+`, readFile(t, apps))
+	assert.Equal(t, `package main
+
+func main() {
+	go newAdmin().Listen(":9000")
+	_ = newAPI().Listen(":3000")
+}
+`, readFile(t, main))
+}
+
+// A Listen in a file that does not import Fiber gets the import with the config.
+func Test_MigrateConfigListenerFields_AddsImport(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "app.go"), []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newApp() *fiber.App {
+	return fiber.New(fiber.Config{Prefork: true})
+}
+`), 0o600))
+	main := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(`package main
+
+import "log"
+
+func main() {
+	app := newApp()
+	log.Fatal(app.Listen(":3000"))
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, main)
+	assert.Contains(t, content, "\tlog.Fatal(app.Listen(\":3000\", fiber.ListenConfig{EnablePrefork: true}))\n")
+	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3\"\n")
 }

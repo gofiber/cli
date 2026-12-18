@@ -55,10 +55,12 @@ var Migrations = []Migration{
 			v3migrations.MigrateStaticRoutes,
 			v3migrations.MigrateTrustedProxyConfig,
 			v3migrations.MigrateMount,
+			// The TLS helpers become Listen calls with a ListenConfig first, which the
+			// listener settings of the app's config then join.
+			v3migrations.MigrateListenMethods,
 			v3migrations.MigrateConfigListenerFields,
 			v3migrations.MigrateListenerCallbacks,
 			v3migrations.MigrateShutdownHook,
-			v3migrations.MigrateListenMethods,
 			v3migrations.MigrateContextMethods,
 			v3migrations.MigrateSendFileConfig,
 			v3migrations.MigrateCORSConfig,

@@ -243,3 +243,33 @@ var _ = redirect.New(redirect.Config{
 		})
 	}
 }
+
+// A TLS helper of v2 becomes a Listen with a ListenConfig, and the listener settings of the
+// app's config join that ListenConfig: the TLS helpers are migrated before those settings.
+func Test_DoMigration_ListenTLSTakesListenerSettings(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(`package main
+
+import "github.com/gofiber/fiber/v2"
+
+func main() {
+	app := fiber.New(fiber.Config{Prefork: true})
+	_ = app.ListenTLS(":443", "cert.pem", "key.pem")
+}
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
+		[]byte("module test\n\nrequire github.com/gofiber/fiber/v2 v2.52.16\n"), 0o600))
+
+	var buf bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	require.NoError(t, migrations.DoMigration(cmd, dir,
+		semver.MustParse("2.52.16"), semver.MustParse("3.8.0"), true, false, nil, nil))
+
+	content, err := os.ReadFile(main) //nolint:gosec // the path is this test's own temp dir
+	require.NoError(t, err)
+	assert.Contains(t, string(content),
+		"\tapp := fiber.New(fiber.Config{})\n"+
+			"\t_ = app.Listen(\":443\", fiber.ListenConfig{CertFile: \"cert.pem\", CertKeyFile: \"key.pem\", EnablePrefork: true})\n")
+}
