@@ -32,6 +32,29 @@ When a rewrite would leave a Go file that does not parse, `fiber migrate` keeps 
 file as it was, goes on with the other files, and lists the skipped files at the end
 of the run. Migrate them by hand.
 
+## Notes left in the code
+
+Where the code relies on a default that v3 changed, or a use cannot be migrated
+safely, `fiber migrate` writes the v3 form where it can and puts a `// TODO:`
+comment above the code: a redirect that answers 303 See Other where v2 answered
+302 Found, a session that ends after 30 minutes without a request where v2 kept it
+for 24 hours, or a use of the client of v2 that it could not translate. Find them
+with:
+
+```bash
+git diff -U0 | grep '^+.*// TODO'
+```
+
+## Third-party modules
+
+When migrating to v3, each module of
+[gofiber/contrib](https://github.com/gofiber/contrib) moves to the newest release of
+its module for v3 whose `go.mod` requires no newer Fiber than the target of `--to`.
+Each module of [gofiber/storage](https://github.com/gofiber/storage) moves to the
+first release that implements the `fiber.Storage` of v3 and that `go mod tidy` can
+resolve; a newer release, or a newer major, that the project requires already stays.
+`--third-party` refreshes them to their latest releases afterwards.
+
 ## Examples
 
 Upgrade to the latest Fiber version:
