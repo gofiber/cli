@@ -309,8 +309,50 @@ import (
 )
 
 func setup(app *fiber.App, cfg healthcheck.Config) {
-	// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use
-	app.Use(healthcheck.New(cfg))
+	// TODO: v3 serves one probe per route: this keeps the liveness probe of cfg; register the readiness probe with app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...))
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New(cfg))
+}
+`, readFile(t, file))
+}
+
+// A middleware passed to the same Use runs in front of the probes as it did, and a config
+// that is not a literal still leaves no healthcheck mounted on every path: it serves the
+// liveness endpoint, with a note.
+func Test_MigrateHealthcheckConfig_UseShapes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func setup(app *fiber.App, cfg healthcheck.Config) {
+	app.Use(basicauth.New(), healthcheck.New())
+	app.Use("/ops", healthcheck.New(cfg))
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateHealthcheckConfig(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func setup(app *fiber.App, cfg healthcheck.Config) {
+	app.Use(basicauth.New())
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
+	// TODO: v3 serves one probe per route: this keeps the liveness probe of cfg; register the readiness probe with app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...))
+	app.Get("/ops"+healthcheck.LivenessEndpoint, healthcheck.New(cfg))
 }
 `, readFile(t, file))
 }
