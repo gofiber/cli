@@ -87,3 +87,29 @@ func setup(app *fiber.App) {
 		"\t// TODO: v3 keys the cache by the path, the query and the Accept headers by default, where v2 keyed it by the path alone\n"+
 		"\tapp.Use(cache.New())\n")
 }
+
+// v2 exported every environment variable unless the config excluded it; v3 exports only
+// the variables of ExportVars.
+func Test_MigrateDefaultNotes_EnvVar(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/envvar"
+)
+
+func setup(app *fiber.App) {
+	app.Use("/env", envvar.New())
+	app.Use("/vars", envvar.New(envvar.Config{ExportVars: map[string]string{"PORT": ""}}))
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateDefaultNotes(newCmd(&buf), dir, nil, nil))
+	assert.Contains(t, readFile(t, file), "\t// TODO: v3 exports only the variables of ExportVars, where v2 exported every variable: set ExportVars to keep them\n"+
+		"\tapp.Use(\"/env\", envvar.New())\n"+
+		"\tapp.Use(\"/vars\", envvar.New(")
+}
