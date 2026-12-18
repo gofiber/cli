@@ -129,6 +129,58 @@ func isFiberConfigDepth(e ast.Expr, fiber string, depth int) bool {
 	return false
 }
 
+// isPkgConfig reports whether e is the Config of the package the file knows as pkg, as far
+// as the file tells: a literal of it, its ConfigDefault, or a variable or parameter the file
+// declares as one. It needs a file parsed with parseForEditsResolved.
+func isPkgConfig(e ast.Expr, pkg string) bool {
+	return isPkgConfigDepth(e, pkg, 0)
+}
+
+func isPkgConfigDepth(e ast.Expr, pkg string, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch e := e.(type) {
+	case *ast.ParenExpr:
+		return isPkgConfigDepth(e.X, pkg, depth+1)
+	case *ast.StarExpr:
+		return isPkgConfigDepth(e.X, pkg, depth+1)
+	case *ast.UnaryExpr:
+		return e.Op == token.AND && isPkgConfigDepth(e.X, pkg, depth+1)
+	case *ast.CompositeLit:
+		return isPkgSelector(e.Type, pkg, typeConfig)
+	case *ast.SelectorExpr:
+		return isPkgSelector(e, pkg, "ConfigDefault")
+	case *ast.Ident:
+		if e.Obj == nil {
+			return false
+		}
+		switch d := e.Obj.Decl.(type) {
+		case *ast.Field:
+			return isFiberConfigType(d.Type, pkg)
+		case *ast.ValueSpec:
+			if d.Type != nil {
+				return isFiberConfigType(d.Type, pkg)
+			}
+			for i, n := range d.Names {
+				if n.Name == e.Name && i < len(d.Values) {
+					return isPkgConfigDepth(d.Values[i], pkg, depth+1)
+				}
+			}
+		case *ast.AssignStmt:
+			if len(d.Lhs) != len(d.Rhs) {
+				return false
+			}
+			for i, l := range d.Lhs {
+				if id, ok := l.(*ast.Ident); ok && id.Name == e.Name {
+					return isPkgConfigDepth(d.Rhs[i], pkg, depth+1)
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isFiberConfigType(t ast.Expr, fiber string) bool {
 	if star, ok := t.(*ast.StarExpr); ok {
 		t = star.X
