@@ -2,6 +2,8 @@ package v3_test
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -162,4 +164,39 @@ func Test_Migrations_LeaveOtherConfigs(t *testing.T) {
 			assert.Empty(t, buf.String())
 		})
 	}
+}
+
+// A file of a package that gets its app from a constructor names no Fiber, but another file
+// of the package does: its calls are of the app of Fiber.
+func Test_Migrations_FiberPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "app.go"), []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newApp() *fiber.App { return fiber.New() }
+`), 0o600))
+	main := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(main, []byte(`package main
+
+func main() {
+	app := newApp()
+	app.Static("/", "./public")
+	app.Mount("/sub", newApp())
+	_, _ = app.Test(nil, 1000)
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateStaticRoutes(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateMount(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateAppTestConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, main)
+	assert.Contains(t, content, `app.Get("/*", static.New("./public"))`)
+	assert.Contains(t, content, `app.Use("/sub", newApp())`)
+	assert.Contains(t, content, `app.Test(nil, fiber.TestConfig{`)
 }
