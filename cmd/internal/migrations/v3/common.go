@@ -484,47 +484,6 @@ func commentEnd(src string, i int) int {
 	return len(src) - 1
 }
 
-// replaceCall finds invocations of name within src and allows custom
-// replacement based on the parsed arguments. The repl function receives the
-// original call substring and the slice of parsed arguments and must return the
-// replacement text (which may be the original call if no change is needed).
-func replaceCall(src, name string, repl func(call string, args []string) string) string {
-	re := regexp.MustCompile(regexp.QuoteMeta(name) + `\(`)
-	matches := re.FindAllStringIndex(src, -1)
-	if len(matches) == 0 {
-		return src
-	}
-
-	var b strings.Builder
-	last := 0
-	for _, m := range matches {
-		if _, err := b.WriteString(src[last:m[0]]); err != nil {
-			return src
-		}
-		start := m[1]
-		end, inner := extractCall(src, start)
-		call := src[m[0]:end]
-		args := splitArgs(inner)
-		replCall := repl(call, args)
-		if replCall != call && strings.HasPrefix(replCall, name+"(") {
-			if end2, inner2 := extractCall(replCall, len(name)+1); end2 <= len(replCall) {
-				args2 := splitArgs(inner2)
-				if repl(replCall, args2) != replCall {
-					replCall = call
-				}
-			}
-		}
-		if _, err := b.WriteString(replCall); err != nil {
-			return src
-		}
-		last = end
-	}
-	if _, err := b.WriteString(src[last:]); err != nil {
-		return src
-	}
-	return b.String()
-}
-
 // identHasType reports whether the identifier appears with the given type in the
 // source. The type comparison ignores whether the identifier is a pointer.
 func identHasType(src, ident, typ string) bool {

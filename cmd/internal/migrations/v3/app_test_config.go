@@ -2,6 +2,10 @@ package v3
 
 import (
 	"fmt"
+	"go/ast"
+	"go/token"
+	"regexp"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -10,26 +14,13 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+var timePath = regexp.MustCompile(`^time$`)
+
+// MigrateAppTestConfig turns the timeout in milliseconds that app.Test took in v2 into the
+// fiber.TestConfig it takes in v3. A timeout of -1, which v2 read as none, is a TestConfig
+// without one; any other keeps failing the test when the app answers too late, as v2 did.
 func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		return replaceCall(content, ".Test", func(call string, args []string) string {
-			if len(args) != 2 {
-				return call
-			}
-			arg := strings.TrimSpace(args[1])
-			if strings.HasPrefix(arg, "fiber.TestConfig") {
-				return call
-			}
-			if arg == "-1" {
-				return fmt.Sprintf(".Test(%s, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})", args[0])
-			}
-			return fmt.Sprintf(
-				".Test(%s, fiber.TestConfig{Timeout: time.Duration(%s) * time.Millisecond})",
-				args[0],
-				arg,
-			)
-		})
-	})
+	changed, err := internal.ChangeFileContent(cwd, migrateAppTestContent)
 	if err != nil {
 		return fmt.Errorf("failed to migrate app.Test calls: %w", err)
 	}
@@ -39,4 +30,75 @@ func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) 
 
 	cmd.Println("Migrating app.Test usages")
 	return nil
+}
+
+func migrateAppTestContent(content string) string {
+	if !strings.Contains(content, ".Test(") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	fiber, needFiber := src.fiberName()
+	timeName := src.importName(timePath)
+	needTime := timeName == ""
+	if needTime {
+		timeName = "time"
+	}
+	imported := map[string]bool{}
+	for _, spec := range src.file.Imports {
+		if path, err := strconv.Unquote(spec.Path.Value); err == nil {
+			imported[packageNameOf(path)] = true
+		}
+		if spec.Name != nil {
+			imported[spec.Name.Name] = true
+		}
+	}
+
+	usedTime := false
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 2 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Test" {
+			return true
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && imported[id.Name] {
+			return true // a function of a package
+		}
+		arg := call.Args[1]
+		switch a := arg.(type) {
+		case *ast.CompositeLit, *ast.FuncLit:
+			return true // a TestConfig already, or not a timeout
+		case *ast.BasicLit:
+			if a.Kind != token.INT {
+				return true
+			}
+		}
+		if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.SUB {
+			if lit, ok := u.X.(*ast.BasicLit); ok && lit.Value == "1" {
+				src.replace(arg, fiber+".TestConfig{Timeout: 0, FailOnTimeout: false}")
+				return true
+			}
+		}
+		src.replace(arg, fmt.Sprintf("%s.TestConfig{Timeout: %[2]s.Duration(%[3]s) * %[2]s.Millisecond, FailOnTimeout: true}",
+			fiber, timeName, src.text(arg)))
+		usedTime = true
+		return true
+	})
+
+	out := src.apply()
+	if out == content {
+		return content
+	}
+	if needFiber {
+		out = addImport(out, fiberV3Path)
+	}
+	if usedTime && needTime {
+		out = addImport(out, "time")
+	}
+	return out
 }

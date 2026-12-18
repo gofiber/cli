@@ -3,6 +3,7 @@ package v3_test
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,7 +35,8 @@ func main() {
 	require.NoError(t, v3.MigrateAppTestConfig(cmd, dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(2000) * time.Millisecond})")
+	// v2 failed a test that ran past its timeout; a TestConfig only does with FailOnTimeout.
+	assert.Contains(t, content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(2000) * time.Millisecond, FailOnTimeout: true})")
 	assert.Contains(t, content, "\"time\"")
 	assert.Contains(t, buf.String(), "Migrating app.Test usages")
 }
@@ -145,5 +147,54 @@ func main() {
 	require.NoError(t, v3.MigrateAppTestConfig(cmd, dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(timeoutMS) * time.Millisecond})")
+	assert.Contains(t, content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(timeoutMS) * time.Millisecond, FailOnTimeout: true})")
+}
+
+// The test file may import neither Fiber nor time, and may give Fiber another name: the
+// config is written with the name the file uses, and the imports it needs are added.
+func Test_MigrateAppTestConfig_Imports(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	plain := writeTempFile(t, dir, `package main
+
+import (
+	"net/http/httptest"
+	"testing"
+)
+
+func TestApp(t *testing.T) {
+	app := newApp()
+	_, _ = app.Test(httptest.NewRequest("GET", "/", nil), 500)
+}
+`)
+	aliased := filepath.Join(dir, "aliased_test.go")
+	require.NoError(t, os.WriteFile(aliased, []byte(`package main
+
+import (
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	f "github.com/gofiber/fiber/v3"
+)
+
+func TestOther(t *testing.T) {
+	app := f.New()
+	_ = time.Second
+	_, _ = app.Test(httptest.NewRequest("GET", "/", nil), -1)
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateAppTestConfig(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, plain)
+	assert.Contains(t, content, "\t_, _ = app.Test(httptest.NewRequest(\"GET\", \"/\", nil), fiber.TestConfig{Timeout: time.Duration(500) * time.Millisecond, FailOnTimeout: true})\n")
+	assert.Contains(t, content, "\t\"time\"\n")
+	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3\"\n")
+
+	content = readFile(t, aliased)
+	assert.Contains(t, content, "\t_, _ = app.Test(httptest.NewRequest(\"GET\", \"/\", nil), f.TestConfig{Timeout: 0, FailOnTimeout: false})\n")
+	assert.NotContains(t, content, "\t\"github.com/gofiber/fiber/v3\"\n")
 }
