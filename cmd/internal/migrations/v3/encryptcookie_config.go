@@ -2,7 +2,7 @@ package v3
 
 import (
 	"fmt"
-	"regexp"
+	"go/ast"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -12,15 +12,7 @@ import (
 )
 
 func MigrateEncryptcookieConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	reConfig := regexp.MustCompile(`encryptcookie\.Config{`)
-
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		return IterateConfigBlocks(content, reConfig, func(cfg string) string {
-			cfg = addEncryptcookieParam(cfg, "Encryptor")
-			cfg = addEncryptcookieParam(cfg, "Decryptor")
-			return cfg
-		})
-	})
+	changed, err := internal.ChangeFileContent(cwd, migrateEncryptcookieContent)
 	if err != nil {
 		return fmt.Errorf("failed to migrate encryptcookie configs: %w", err)
 	}
@@ -32,44 +24,103 @@ func MigrateEncryptcookieConfig(cmd *cobra.Command, cwd string, _, _ *semver.Ver
 	return nil
 }
 
-func addEncryptcookieParam(cfg, field string) string {
-	re := regexp.MustCompile(field + `:\s*func\s*\(([^)]*)\)`)
-	return re.ReplaceAllStringFunc(cfg, func(match string) string {
-		sub := re.FindStringSubmatch(match)
-		if len(sub) < 2 {
-			return match
-		}
+// encryptcookieCallNote is put above a call of EncryptCookie or DecryptCookie with the
+// arguments of v2, outside an Encryptor or a Decryptor, which has no name to pass.
+const encryptcookieCallNote = "// TODO: v3 takes the name of the cookie first, and binds the encrypted value to it"
 
-		params := sub[1]
-		trimmed := strings.TrimSpace(params)
-		if trimmed == "" {
-			return match
-		}
+// migrateEncryptcookieContent gives the Encryptor and the Decryptor of a config of the
+// encryptcookie middleware the name of the cookie, which v3 passes first, and passes it to
+// the EncryptCookie and DecryptCookie they call, which take it first too. Another call of
+// those with the arguments of v2 gets a note.
+func migrateEncryptcookieContent(content string) string {
+	if !strings.Contains(content, "encryptcookie") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	name := src.importName(middlewarePath("encryptcookie"))
+	if name == "" {
+		return content
+	}
+	isCookieFunc := func(call *ast.CallExpr) bool {
+		return len(call.Args) == 2 &&
+			(isPkgSelector(call.Fun, name, "EncryptCookie") || isPkgSelector(call.Fun, name, "DecryptCookie"))
+	}
 
-		args := splitArgs(params)
-		var nonEmpty []string
-		for _, arg := range args {
-			if strings.TrimSpace(arg) != "" {
-				nonEmpty = append(nonEmpty, arg)
+	handled := map[*ast.CallExpr]bool{}
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || !isPkgSelector(lit.Type, name, typeConfig) {
+			return true
+		}
+		for _, field := range []string{"Encryptor", "Decryptor"} {
+			i, ok := configFields(lit)[field]
+			if !ok {
+				continue
+			}
+			fn, ok := fieldValue(lit, i).(*ast.FuncLit)
+			if !ok {
+				continue
+			}
+			var calls []*ast.CallExpr
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok && isCookieFunc(call) {
+					calls = append(calls, call)
+				}
+				return true
+			})
+			param := addCookieNameParam(src, fn, len(calls) > 0)
+			if param == "" {
+				continue
+			}
+			for _, call := range calls {
+				src.insertAt(call.Args[0].Pos(), param+", ")
+				handled[call] = true
 			}
 		}
-
-		if len(nonEmpty) != 2 {
-			return match
-		}
-
-		insertPos := 0
-		for insertPos < len(params) && (params[insertPos] == ' ' || params[insertPos] == '\t' || params[insertPos] == '\n') {
-			insertPos++
-		}
-
-		insertion := "_ string, "
-		if idx := strings.LastIndex(params[:insertPos], "\n"); idx >= 0 {
-			indent := params[idx+1 : insertPos]
-			insertion = "_ string,\n" + indent
-		}
-
-		newParams := params[:insertPos] + insertion + params[insertPos:]
-		return strings.Replace(match, "("+params+")", "("+newParams+")", 1)
+		return true
 	})
+
+	parents := src.parents()
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || !isCookieFunc(call) || handled[call] {
+			return true
+		}
+		for p := parents[call]; p != nil; p = parents[p] {
+			if stmt, ok := p.(ast.Stmt); ok {
+				src.noteAbove(stmt, encryptcookieCallNote)
+				break
+			}
+		}
+		return true
+	})
+	return src.apply()
+}
+
+// addCookieNameParam gives fn, a function of v2 that takes the value and the key, the name of
+// the cookie as its first parameter, which is _ unless named is true. It returns the name of
+// the parameter, "" for a function that does not take the two parameters of v2.
+func addCookieNameParam(src *sourceEdits, fn *ast.FuncLit, named bool) string {
+	params := fn.Type.Params.List
+	count := 0
+	for _, p := range params {
+		count += max(len(p.Names), 1)
+	}
+	if count != 2 || len(params) == 0 {
+		return ""
+	}
+	param := "_"
+	if named {
+		param = unusedName(src.text(fn), "name", "cookieName", "cookie")
+	}
+	first := params[0]
+	insertion := param + " string, "
+	if src.fset.Position(first.Pos()).Line != src.fset.Position(fn.Type.Params.Opening).Line {
+		insertion = param + " string,\n" + src.lineIndent(first)
+	}
+	src.insertAt(first.Pos(), insertion)
+	return param
 }
