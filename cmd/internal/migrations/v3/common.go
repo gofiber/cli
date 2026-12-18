@@ -167,10 +167,6 @@ func replaceStringField(src, field string, fn func(indent, val, comma, comment, 
 	return replaceFieldImpl(src, field, true, fn)
 }
 
-func replaceField(src, field string, fn func(indent, val, comma, comment, newline string) string) string {
-	return replaceFieldImpl(src, field, false, fn)
-}
-
 func replaceFieldImpl(src, field string, unquote bool, fn func(indent, val, comma, comment, newline string) string) string {
 	re := regexp.MustCompile(regexp.QuoteMeta(field) + `:\s*`)
 	var b strings.Builder

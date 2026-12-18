@@ -381,6 +381,27 @@ func (s *sourceEdits) editElements(lit *ast.CompositeLit, edit func(i int) eleme
 	}
 }
 
+// appendElement adds text as the last element of lit: on a line of its own, with the
+// indentation of the last element, when that element stands on lines of its own, and
+// behind the last element otherwise.
+func (s *sourceEdits) appendElement(lit *ast.CompositeLit, text string) {
+	if len(lit.Elts) == 0 {
+		s.insertAt(lit.Rbrace, text)
+		return
+	}
+	last := lit.Elts[len(lit.Elts)-1]
+	start, end, ok := s.ownsLine(last)
+	if !ok {
+		s.insertAt(last.End(), ", "+text)
+		return
+	}
+	indentEnd := start
+	for indentEnd < len(s.content) && (s.content[indentEnd] == ' ' || s.content[indentEnd] == '\t') {
+		indentEnd++
+	}
+	s.edits = append(s.edits, textEdit{start: end, end: end, text: s.content[start:indentEnd] + text + ",\n"})
+}
+
 // importNameAs returns the name the file gives the package whose import path matches re,
 // pkg for an import without a name, or "" when the file does not import it (or only for
 // its side effects). pkg is the name of a package that is not the last element of its
