@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -121,7 +122,7 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 			return true
 		}
 
-		if !isSessionStoreInFunction(src, ident.Name, fset, assign) {
+		if !isSessionStoreInFunction(src, ident.Name, fset, assign) && !isPackageSessionStore(file, ident) {
 			return true
 		}
 
@@ -425,4 +426,23 @@ func findErrorBlockEndFallback(lines []string, startIdx int) int {
 		}
 	}
 	return -1
+}
+
+// isPackageSessionStore reports whether ident is a store that the file declares, at the
+// level of its package or elsewhere, as made by the NewStore of the session middleware.
+func isPackageSessionStore(file *ast.File, ident *ast.Ident) bool {
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || !sessionPath.MatchString(path) {
+			continue
+		}
+		name := "session"
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		if isSessionStore(ident, name) {
+			return true
+		}
+	}
+	return false
 }
