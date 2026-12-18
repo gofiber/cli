@@ -2,6 +2,7 @@ package v3
 
 import (
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"regexp"
@@ -91,7 +92,7 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 				return fmt.Sprintf(r.format, args...)
 			})
 		}
-		return content
+		return noteCustomLoggers(content)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate logger generics: %w", err)
@@ -102,4 +103,41 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 
 	cmd.Println("Migrating logger generics")
 	return nil
+}
+
+// customLoggerNote is put above the WithContext of a logger of the app that implements the
+// AllLogger of v2.
+const customLoggerNote = "// TODO: the AllLogger of v3 takes WithContext(ctx any) and a method Logger() that returns the logger beneath: change this logger by hand"
+
+var (
+	fiberLogPath = regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+/log$`)
+	contextPath  = regexp.MustCompile(`^context$`)
+)
+
+// noteCustomLoggers puts a note above the method WithContext(ctx context.Context) of a type
+// that returns a CommonLogger of Fiber: a logger of the app made for the AllLogger of v2.
+func noteCustomLoggers(content string) string {
+	if !strings.Contains(content, "WithContext") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	logName, contextName := src.importName(fiberLogPath), src.importName(contextPath)
+	if logName == "" || contextName == "" {
+		return content
+	}
+	for _, decl := range src.file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv == nil || fn.Name.Name != "WithContext" || fn.Type.Results == nil {
+			continue
+		}
+		params, results := fn.Type.Params.List, fn.Type.Results.List
+		if len(params) == 1 && isPkgSelector(params[0].Type, contextName, "Context") &&
+			len(results) == 1 && isPkgSelector(results[0].Type, logName, "CommonLogger") {
+			src.noteAbove(fn, customLoggerNote)
+		}
+	}
+	return src.apply()
 }

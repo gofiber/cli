@@ -144,3 +144,34 @@ func main() {
 	assert.Contains(t, content, "\tvar cl log.ConfigurableLogger[any] = log.DefaultLogger[any]()\n")
 	assert.Contains(t, buf.String(), "Migrating logger generics")
 }
+
+// A logger of the app made for the AllLogger of v2 does not implement the one of v3, which
+// takes an any in WithContext and has a method Logger: its WithContext gets a note.
+func Test_MigrateLoggerGenerics_CustomLogger(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"context"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+type myLogger struct{ log.CommonLogger }
+
+func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return l }
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "// TODO: the AllLogger of v3 takes WithContext(ctx any) and a method Logger() that returns the logger beneath: change this logger by hand\n"+
+		"func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return l }\n")
+
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
