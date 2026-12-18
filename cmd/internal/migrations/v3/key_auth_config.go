@@ -47,7 +47,7 @@ func migrateKeyAuthContent(content string) string {
 	needExtractors := false
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		lit, ok := n.(*ast.CompositeLit)
-		if ok && isPkgSelector(lit.Type, name, typeConfig) && migrateLookupFields(src, lit, "KeyLookup", "AuthScheme") {
+		if ok && isPkgSelector(lit.Type, name, typeConfig) && migrateLookupFields(src, lit, "KeyLookup", "AuthScheme", nil) {
 			needExtractors = true
 		}
 		return true

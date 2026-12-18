@@ -18,6 +18,9 @@ import (
 // module of v3, and the standalone jwt modules of the v2 era.
 var jwtImportPath = regexp.MustCompile(`^github\.com/gofiber/(?:contrib(?:/v\d+)?/)?jwt(?:/v\d+)?$`)
 
+// golangJWTNote is put above the import of golang-jwt v4 that becomes one of v5.
+const golangJWTNote = "// TODO: the jwt of contrib for v3 gives a token of golang-jwt v5: check the changes of v5 to this code"
+
 const (
 	extractorsPath = "github.com/gofiber/fiber/v3/extractors"
 	fieldExtractor = "Extractor"
@@ -61,6 +64,14 @@ func migrateJWTExtractorContent(content string) string {
 	name := src.importNameAs(jwtImportPath, legacyJWTName)
 	if name == "" {
 		return content
+	}
+
+	// the jwt of contrib for v3 gives a token of golang-jwt v5
+	for _, spec := range src.file.Imports {
+		if spec.Path.Value == `"github.com/golang-jwt/jwt/v4"` {
+			src.replace(spec.Path, `"github.com/golang-jwt/jwt/v5"`)
+			src.noteAbove(spec, golangJWTNote)
+		}
 	}
 
 	parents := src.parents()
@@ -162,18 +173,78 @@ func migrateJWTConfig(src *sourceEdits, lit *ast.CompositeLit, name string) bool
 	if i, ok := fields["ErrorHandler"]; ok {
 		src.noteAbove(lit.Elts[i], fmt.Sprintf("// TODO: v3 passes extractors.ErrNotFound to the ErrorHandler when the request has no token, where v2 passed %s.ErrJWTMissingOrMalformed", name))
 	}
-	return migrateLookupFields(src, lit, "TokenLookup", "AuthScheme")
+	return migrateLookupFields(src, lit, "TokenLookup", "AuthScheme", legacyJWTFields(src, lit, name))
+}
+
+// legacyJWTFields returns the changes to the fields of a config of the standalone jwt
+// module of the v2 era, which took the key and its method apart where the jwt of contrib
+// takes a SigningKey that holds both, and its key sets as KeySetURL and KeySetURLs. A
+// SigningKey is of that module when the config has a SigningMethod, or when it is a []byte.
+func legacyJWTFields(src *sourceEdits, lit *ast.CompositeLit, name string) map[int]elementEdit {
+	fields := configFields(lit)
+	more := map[int]elementEdit{}
+	methodIdx, hasMethod := fields["SigningMethod"]
+	if i, ok := fields["SigningKey"]; ok {
+		v := fieldValue(lit, i)
+		if !isPkgSelector(compositeType(v), name, "SigningKey") && (hasMethod || isByteSlice(v)) {
+			inner := "Key: " + src.text(v)
+			if hasMethod {
+				inner = "JWTAlg: " + src.text(fieldValue(lit, methodIdx)) + ", " + inner
+				more[methodIdx] = elementEdit{drop: true}
+			}
+			more[i] = elementEdit{text: "SigningKey: " + name + ".SigningKey{" + inner + "}"}
+		}
+	}
+	if i, ok := fields["KeySetURL"]; ok {
+		more[i] = elementEdit{text: "JWKSetURLs: []string{" + src.text(fieldValue(lit, i)) + "}"}
+	}
+	if i, ok := fields["KeySetURLs"]; ok {
+		more[i] = elementEdit{text: "JWKSetURLs: " + src.text(fieldValue(lit, i))}
+	}
+	return more
+}
+
+// compositeType returns the type of the literal e, or of the literal e points at; nil for
+// another expression.
+func compositeType(e ast.Expr) ast.Expr {
+	if u, ok := e.(*ast.UnaryExpr); ok {
+		e = u.X
+	}
+	if lit, ok := e.(*ast.CompositeLit); ok {
+		return lit.Type
+	}
+	return nil
+}
+
+// isByteSlice reports whether e is a []byte: a conversion to one, or a literal of one.
+func isByteSlice(e ast.Expr) bool {
+	var t ast.Expr
+	switch v := e.(type) {
+	case *ast.CallExpr:
+		t = v.Fun
+	case *ast.CompositeLit:
+		t = v.Type
+	}
+	arr, ok := t.(*ast.ArrayType)
+	if !ok || arr.Len != nil {
+		return false
+	}
+	id, ok := arr.Elt.(*ast.Ident)
+	return ok && id.Name == "byte"
 }
 
 // migrateLookupFields replaces the lookup and the scheme fields of a config of v2, such as
 // the TokenLookup and the AuthScheme of jwt or the KeyLookup and the AuthScheme of keyauth,
 // by the Extractor that reads the same token, or by a note where the migration cannot tell
 // what they read. It reports whether it wrote an Extractor.
-func migrateLookupFields(src *sourceEdits, lit *ast.CompositeLit, lookupField, schemeField string) bool {
+func migrateLookupFields(src *sourceEdits, lit *ast.CompositeLit, lookupField, schemeField string, more map[int]elementEdit) bool {
 	fields := configFields(lit)
 	lookupIdx, hasLookup := fields[lookupField]
 	schemeIdx, hasScheme := fields[schemeField]
 	if !hasLookup && !hasScheme {
+		if len(more) > 0 {
+			src.editElements(lit, func(i int) elementEdit { return more[i] })
+		}
 		return false
 	}
 
@@ -199,7 +270,7 @@ func migrateLookupFields(src *sourceEdits, lit *ast.CompositeLit, lookupField, s
 		case (hasLookup && i == lookupIdx) || (hasScheme && i == schemeIdx):
 			return elementEdit{drop: true}
 		}
-		return elementEdit{}
+		return more[i]
 	})
 	return extractor != ""
 }
