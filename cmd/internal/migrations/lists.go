@@ -91,7 +91,7 @@ var Migrations = []Migration{
 			v3migrations.MigrateBasicauthStorePassword,
 			v3migrations.MigrateReqHeaderParser,
 			v3migrations.MigrateRenamedIdentifiers,
-			MigrateGoVersion("1.25"),
+			MigrateGoVersionForTarget,
 		},
 	},
 	{

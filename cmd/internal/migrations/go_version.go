@@ -21,6 +21,7 @@ func MigrateGoVersion(minVersion string) func(*cobra.Command, string, *semver.Ve
 		if err != nil {
 			return fmt.Errorf("find modules: %w", err)
 		}
+		anyChanged := false
 		for _, dir := range dirs {
 			modFile := filepath.Join(dir, "go.mod")
 			b, err := os.ReadFile(modFile) // #nosec G304
@@ -30,14 +31,18 @@ func MigrateGoVersion(minVersion string) func(*cobra.Command, string, *semver.Ve
 			lines := strings.Split(string(b), "\n")
 			changed := false
 			for i, line := range lines {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "go ") {
-					currVer, err := semver.NewVersion(strings.TrimSpace(strings.TrimPrefix(line, "go")))
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "go ") {
+					currVer, err := semver.NewVersion(strings.TrimSpace(strings.TrimPrefix(trimmed, "go")))
 					if err != nil {
 						return fmt.Errorf("parse go version in %s: %w", modFile, err)
 					}
 					if currVer.LessThan(minVer) {
 						lines[i] = "go " + minVer.String()
+						// Keep the line ending of a go.mod written with CRLF.
+						if strings.HasSuffix(line, "\r") {
+							lines[i] += "\r"
+						}
 						changed = true
 					}
 					break
@@ -47,11 +52,39 @@ func MigrateGoVersion(minVersion string) func(*cobra.Command, string, *semver.Ve
 				if err := os.WriteFile(modFile, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
 					return fmt.Errorf("write %s: %w", modFile, err)
 				}
+				anyChanged = true
 			}
 		}
-		cmd.Printf("Ensuring go version >= %s\n", minVer.String())
+		if anyChanged {
+			cmd.Printf("Ensuring go version >= %s\n", minVer.String())
+		}
 		return nil
 	}
+}
+
+// fiberGoVersions holds the go directive of the go.mod of the releases of Fiber v3,
+// newest first: a project that requires such a release has to declare at least that
+// version of Go.
+var fiberGoVersions = []struct {
+	from      *semver.Version
+	goVersion string
+}{
+	{from: semver.MustParse("3.6.0-0"), goVersion: "1.26"},
+	{from: semver.MustParse("3.0.0-rc.1"), goVersion: "1.25"},
+	{from: semver.MustParse("3.0.0-beta.5"), goVersion: "1.24"},
+	{from: semver.MustParse("3.0.0-beta.4"), goVersion: "1.23"},
+	{from: semver.MustParse("3.0.0-0"), goVersion: "1.21"},
+}
+
+// MigrateGoVersionForTarget raises the go directive of the go.mod files that require
+// Fiber to the version that the target release of Fiber declares.
+func MigrateGoVersionForTarget(cmd *cobra.Command, cwd string, curr, target *semver.Version) error {
+	for _, v := range fiberGoVersions {
+		if !target.LessThan(v.from) {
+			return MigrateGoVersion(v.goVersion)(cmd, cwd, curr, target)
+		}
+	}
+	return nil
 }
 
 // fiberModuleDirs returns directories under root containing a go.mod file that
