@@ -14,6 +14,9 @@ import (
 
 func MigrateStaticRoutes(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+		if !importsFiber(content) {
+			return content
+		}
 		re := regexp.MustCompile(`\.Static\(\s*("[^"]*")\s*,\s*("[^"]*")(?:,\s*([^)]*))?\)`)
 		content = re.ReplaceAllStringFunc(content, func(m string) string {
 			sub := re.FindStringSubmatch(m)

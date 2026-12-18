@@ -489,6 +489,16 @@ func identHasTypePattern(src, ident, typ string) bool {
 	return re.MatchString(src)
 }
 
+// reFiberImport matches the import of the package of Fiber itself, at any major version.
+var reFiberImport = regexp.MustCompile(`"github\.com/gofiber/fiber/v\d+"`)
+
+// importsFiber reports whether src imports the package of Fiber itself: a migration that
+// finds a call by the name of its method, which another type may have too, changes only
+// such a file.
+func importsFiber(src string) bool {
+	return reFiberImport.MatchString(src)
+}
+
 // reFiberImportName matches an import of Fiber under a name of its own.
 var reFiberImportName = regexp.MustCompile(`(?m)^\s*(?:import\s+)?([A-Za-z_]\w*)\s+"github\.com/gofiber/fiber/v\d+"`)
 
