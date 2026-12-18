@@ -33,7 +33,9 @@ func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) 
 }
 
 func migrateAppTestContent(content string) string {
-	if !strings.Contains(content, ".Test(") {
+	// a test of an app imports Fiber, or httptest for its requests; another type may have a
+	// method Test too
+	if !strings.Contains(content, ".Test(") || (!importsFiber(content) && !strings.Contains(content, `"net/http/httptest"`)) {
 		return content
 	}
 	src, ok := parseForEdits(content)

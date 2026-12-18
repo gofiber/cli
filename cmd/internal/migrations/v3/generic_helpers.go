@@ -39,6 +39,9 @@ func migrateParamsIntErrors(content string) string {
 		if !ok || sel.Sel.Name != "ParamsInt" {
 			return
 		}
+		if ident := GetBaseIdent(sel.X); ident == nil || !isFiberCtx(content, ident.Name) {
+			return
+		}
 
 		if name == "" {
 			name = "strconv"
@@ -93,23 +96,26 @@ func MigrateGenericHelpers(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 			}
 		}
 
-		assignReplacements := []struct {
-			re   *regexp.Regexp
-			repl string
-		}{
-			{reParamsIntAssign, "$1, $2 := " + fiber + ".Params[int]($3, $4), error(nil)"},
-			{reQueryIntAssign, "$1, $2 := " + fiber + ".Query[int]($3, $4), error(nil)"},
-			{reQueryFloatAssign, "$1, $2 := " + fiber + ".Query[float64]($3, $4), error(nil)"},
-			{reQueryBoolAssign, "$1, $2 := " + fiber + ".Query[bool]($3, $4), error(nil)"},
-		}
-		for _, r := range assignReplacements {
-			content = r.re.ReplaceAllString(content, r.repl)
+		// only the methods of a Ctx of Fiber: another type may have methods of the same name
+		replaceOnCtx := func(re *regexp.Regexp, repl string, recv int) {
+			content = re.ReplaceAllStringFunc(content, func(m string) string {
+				sub := re.FindStringSubmatch(m)
+				if len(sub) <= recv || !isFiberCtx(content, sub[recv]) {
+					return m
+				}
+				return re.ReplaceAllString(m, repl)
+			})
 		}
 
-		content = reParamsInt.ReplaceAllString(content, fiber+".Params[int]($1, ")
-		content = reQueryInt.ReplaceAllString(content, fiber+".Query[int]($1, ")
-		content = reQueryFloat.ReplaceAllString(content, fiber+".Query[float64]($1, ")
-		content = reQueryBool.ReplaceAllString(content, fiber+".Query[bool]($1, ")
+		replaceOnCtx(reParamsIntAssign, "$1, $2 := "+fiber+".Params[int]($3, $4), error(nil)", 3)
+		replaceOnCtx(reQueryIntAssign, "$1, $2 := "+fiber+".Query[int]($3, $4), error(nil)", 3)
+		replaceOnCtx(reQueryFloatAssign, "$1, $2 := "+fiber+".Query[float64]($3, $4), error(nil)", 3)
+		replaceOnCtx(reQueryBoolAssign, "$1, $2 := "+fiber+".Query[bool]($3, $4), error(nil)", 3)
+
+		replaceOnCtx(reParamsInt, fiber+".Params[int]($1, ", 1)
+		replaceOnCtx(reQueryInt, fiber+".Query[int]($1, ", 1)
+		replaceOnCtx(reQueryFloat, fiber+".Query[float64]($1, ", 1)
+		replaceOnCtx(reQueryBool, fiber+".Query[bool]($1, ", 1)
 
 		return content
 	})

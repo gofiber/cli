@@ -14,6 +14,9 @@ func MigrateMount(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	replacer := strings.NewReplacer(".Mount(", ".Use(")
 
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+		if !importsFiber(content) {
+			return content
+		}
 		return replacer.Replace(content)
 	})
 	if err != nil {
