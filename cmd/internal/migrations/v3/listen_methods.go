@@ -62,7 +62,7 @@ func migrateListenMethodsContent(content string) string {
 	tls := src.importName(cryptoTLSPath)
 	needTLS := tls == ""
 	if needTLS {
-		tls = "tls"
+		tls = pkgTLS
 	}
 
 	usedFiber, usedTLS := false, false

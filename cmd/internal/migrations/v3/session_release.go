@@ -112,7 +112,7 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 		}
 
 		methodName := sel.Sel.Name
-		if methodName != "Get" && methodName != "GetByID" {
+		if methodName != funcGet && methodName != "GetByID" {
 			return true
 		}
 
