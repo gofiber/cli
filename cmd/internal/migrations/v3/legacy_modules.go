@@ -1,6 +1,7 @@
 package v3
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -30,17 +31,23 @@ var legacyModules = []legacyModule{
 	{path: "github.com/gofiber/rewrite/v2", target: fiberV3Middleware + "rewrite"},
 }
 
-// filterConfigs are the packages of v3 whose configs said Filter in v2, in a standalone
-// module or in the websocket module of contrib, where v3 says Next. The value tells whether
-// Filter said when to run the middleware, where Next says when to skip it: the Filter of
-// websocket upgraded the request when it returned true. No middleware of Fiber v2 had a
-// field named Filter, so the field of such a config comes from v2.
-var filterConfigs = map[string]bool{
-	contribV3Prefix + "websocket":  true,
-	fiberV3Middleware + "helmet":   false,
-	fiberV3Middleware + "keyauth":  false,
-	fiberV3Middleware + "redirect": false,
-	fiberV3Middleware + "rewrite":  false,
+// filterConfig is a package of v3 whose config said Filter in v2, in a standalone module or in
+// a module of contrib, where v3 says Next. No middleware of Fiber v2 had a field named Filter,
+// so the field of such a config comes from v2.
+type filterConfig struct {
+	pkg string // the name of the package when it is not the last element of its path
+	// inverted marks a Filter that said when to run the middleware, where Next says when
+	// to skip it: the Filter of websocket upgraded the request when it returned true.
+	inverted bool
+}
+
+var filterConfigs = map[string]filterConfig{
+	contribV3Prefix + "websocket":  {inverted: true},
+	contribV3Prefix + contribJWT:   {pkg: legacyJWTName},
+	fiberV3Middleware + "helmet":   {},
+	fiberV3Middleware + "keyauth":  {},
+	fiberV3Middleware + "redirect": {},
+	fiberV3Middleware + "rewrite":  {},
 }
 
 const fieldFilter = "Filter"
@@ -85,16 +92,16 @@ func migrateFilterFields(content string) string {
 		if err != nil {
 			continue
 		}
-		inv, ok := filterConfigs[path]
+		cfg, ok := filterConfigs[path]
 		if !ok {
 			continue
 		}
-		name := packageNameOf(path)
+		name := cmp.Or(cfg.pkg, packageNameOf(path))
 		if spec.Name != nil {
 			name = spec.Name.Name
 		}
 		if name != "_" && name != "." {
-			inverted[name] = inv
+			inverted[name] = cfg.inverted
 		}
 	}
 	if len(inverted) == 0 {

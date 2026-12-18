@@ -685,3 +685,37 @@ func filterFor(string) func(fiber.Ctx) bool { return nil }
 	content := readFile(t, file)
 	assert.Contains(t, content, "\t\tNext: func(ctx fiber.Ctx) bool { return !filterFor(c)(ctx) },\n")
 }
+
+// The jwt middleware of contrib said Filter where v3 says Next, with the same meaning, and its
+// package is jwtware whatever its import path says.
+func Test_MigrateContribPackages_JWTFilter(t *testing.T) {
+	dir := t.TempDir()
+
+	restore := v3.SetContribV3VersionFetcher(func(string) (string, error) {
+		return "v1.2.15", nil
+	})
+	t.Cleanup(restore)
+
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/contrib/jwt"
+	"github.com/gofiber/fiber/v3"
+)
+
+func skip(c fiber.Ctx) bool { return c.Path() == "/login" }
+
+var _ = jwtware.New(jwtware.Config{
+	Filter:     skip,
+	SigningKey: jwtware.SigningKey{Key: []byte("secret")},
+})
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\tNext:       skip,\n")
+	assert.NotContains(t, content, "Filter")
+}
