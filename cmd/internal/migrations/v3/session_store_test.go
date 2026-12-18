@@ -3,6 +3,7 @@ package v3_test
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,4 +106,47 @@ func resetAll(s *session.Store) error {
 
 	require.NoError(t, v3.MigrateSessionStore(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
+}
+
+// A store that another file of the package declares is a store too: Delete and Reset get the
+// context of the request, and the sessions of its Get are released.
+func Test_MigrateSessionStore_StoreOfAnotherFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "store.go"), []byte(`package main
+
+import "github.com/gofiber/fiber/v3/middleware/session"
+
+var store = session.New()
+`), 0o600))
+	handlers := filepath.Join(dir, "handlers.go")
+	require.NoError(t, os.WriteFile(handlers, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func logout(c fiber.Ctx) error {
+	sess, err := store.Get(c)
+	if err != nil {
+		return err
+	}
+	_ = sess
+	return store.Delete(c.Query("id"))
+}
+
+func resetAll() error {
+	return store.Reset()
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateSessionStore(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateSessionRelease(cmd, dir, nil, nil))
+
+	assert.Contains(t, readFile(t, filepath.Join(dir, "store.go")), "var store = session.NewStore()")
+	content := readFile(t, handlers)
+	assert.Contains(t, content, "\treturn store.Delete(c.Context(), c.Query(\"id\"))\n")
+	assert.Contains(t, content, "\treturn store.Reset(context.Background())\n")
+	assert.Contains(t, content, "\tdefer sess.Release() // Important: Manual cleanup required\n")
 }
