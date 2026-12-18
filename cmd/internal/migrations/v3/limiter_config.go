@@ -13,7 +13,11 @@ import (
 
 func MigrateLimiterConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		reConfig := regexp.MustCompile(`limiter\.Config{[^}]*}`)
+		name := middlewareImportName(content, "limiter")
+		if name == "" {
+			return content
+		}
+		reConfig := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\.Config{[^}]*}`)
 		return reConfig.ReplaceAllStringFunc(content, func(s string) string {
 			s = strings.ReplaceAll(s, "Duration:", "Expiration:")
 			s = strings.ReplaceAll(s, "Store:", "Storage:")

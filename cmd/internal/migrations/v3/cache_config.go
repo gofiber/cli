@@ -13,7 +13,11 @@ import (
 
 func MigrateCacheConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		reConfig := regexp.MustCompile(`cache\.Config{[^}]*}`)
+		name := middlewareImportName(content, "cache")
+		if name == "" {
+			return content
+		}
+		reConfig := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\.Config{[^}]*}`)
 		reCacheControl := regexp.MustCompile(`\bCacheControl:\s*([^,}]+)`)
 		invertBoolExpr := func(expr string) string {
 			expr = strings.TrimSpace(expr)
