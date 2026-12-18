@@ -148,7 +148,7 @@ func main() {
 	at.NotContains(content, "keyauth.TokenFromContext")
 	at.NotContains(content, "ContextKey")
 	at.Contains(content, ".Use(\"/api\", app)")
-	at.Contains(content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(250) * time.Millisecond})")
+	at.Contains(content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(250) * time.Millisecond, FailOnTimeout: true})")
 	at.Contains(content, ".Listen(")
 	at.Contains(content, "MIMETextJavaScript")
 	at.NotContains(content, "MIMEApplicationJavaScript")
