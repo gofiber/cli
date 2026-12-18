@@ -212,3 +212,105 @@ func main() {
 	assert.NotContains(t, content, "live comment")
 	assert.NotContains(t, content, "ready comment")
 }
+
+// Each app.Use of the healthcheck becomes its routes, and the code around it stays as it
+// was: in v3 a healthcheck mounted with Use would answer every request with its probe.
+func Test_MigrateHealthcheckConfig_ManyUses(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/cors"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func main() {
+	app := fiber.New()
+	app.Use(healthcheck.New())
+	app.Use(healthcheck.New(healthcheck.Config{
+		LivenessProbe: func(c fiber.Ctx) bool {
+			return true
+		},
+		LivenessEndpoint: "/live",
+		ReadinessProbe: func(c fiber.Ctx) bool {
+			return false
+		},
+		ReadinessEndpoint: "/ready",
+	}))
+	api := app.Group("/api")
+	api.Use("/health", healthcheck.New())
+	app.Use(cors.New())
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateHealthcheckConfig(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/cors"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func main() {
+	app := fiber.New()
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
+	app.Get("/live", healthcheck.New(healthcheck.Config{
+		Probe: func(c fiber.Ctx) bool {
+			return true
+		},
+	}))
+	app.Get("/ready", healthcheck.New(healthcheck.Config{
+		Probe: func(c fiber.Ctx) bool {
+			return false
+		},
+	}))
+	api := app.Group("/api")
+	api.Get("/health"+healthcheck.LivenessEndpoint, healthcheck.New())
+	api.Get("/health"+healthcheck.ReadinessEndpoint, healthcheck.New())
+	app.Use(cors.New())
+}
+`, readFile(t, file))
+	assert.Equal(t, "Migrating healthcheck middleware configs\n", buf.String())
+}
+
+// A config the migration cannot split into its two probes is left with a note, and the
+// healthcheck is not left mounted on every path without one.
+func Test_MigrateHealthcheckConfig_ConfigVariable(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func setup(app *fiber.App, cfg healthcheck.Config) {
+	app.Use(healthcheck.New(cfg))
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateHealthcheckConfig(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func setup(app *fiber.App, cfg healthcheck.Config) {
+	// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use
+	app.Use(healthcheck.New(cfg))
+}
+`, readFile(t, file))
+}
