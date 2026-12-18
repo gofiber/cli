@@ -117,7 +117,8 @@ func migrateFilesystemContent(content string) string {
 		switch n := n.(type) {
 		case *ast.CompositeLit:
 			if isPkgSelector(n.Type, name, typeConfig) {
-				m.config(n)
+				call, ok := parents[n].(*ast.CallExpr)
+				m.config(n, ok && isPkgSelector(call.Fun, name, funcNew) && len(call.Args) == 1 && call.Args[0] == n)
 			}
 		case *ast.CallExpr:
 			m.call(n, parents)
@@ -160,8 +161,10 @@ func (m *filesystemMigration) fs(e ast.Expr) string {
 }
 
 // config changes the fields of a config of the filesystem middleware into those of the
-// static middleware.
-func (m *filesystemMigration) config(lit *ast.CompositeLit) {
+// static middleware. The PathPrefix of a config that New takes as it is written moves to the
+// root of static.New; the one of another config stays, which v3 does not compile: dropping
+// it would serve the whole file system.
+func (m *filesystemMigration) config(lit *ast.CompositeLit, direct bool) {
 	m.src.replace(lit.Type, m.static+"."+typeConfig)
 	m.src.editElements(lit, func(i int) elementEdit {
 		kv, ok := lit.Elts[i].(*ast.KeyValueExpr)
@@ -181,7 +184,9 @@ func (m *filesystemMigration) config(lit *ast.CompositeLit) {
 		case "Index":
 			return elementEdit{text: "IndexNames: []string{" + m.src.text(kv.Value) + "}"}
 		case "PathPrefix":
-			return elementEdit{drop: true}
+			if direct {
+				return elementEdit{drop: true}
+			}
 		case "NotFoundFile":
 			return elementEdit{drop: true, note: filesystemNotFound + "\n" + m.src.lineIndent(kv) + "// " + m.src.text(kv)}
 		}

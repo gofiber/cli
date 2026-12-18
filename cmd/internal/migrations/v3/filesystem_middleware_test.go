@@ -423,3 +423,43 @@ func register(app *fiber.App) {
 	assert.NotContains(t, content, "filesystem")
 	assert.Contains(t, buf.String(), "Migrating filesystem middleware")
 }
+
+// A PathPrefix moves to the root of static.New only from a config that New takes as it is
+// written; the PathPrefix of a config kept in a variable stays where it is, with a note, as
+// v3 has no such field: dropping it would serve the whole file system.
+func Test_MigrateFilesystemMiddleware_PathPrefixInVariable(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"embed"
+	"net/http"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v2/middleware/filesystem"
+)
+
+//go:embed dist
+var assets embed.FS
+
+func register(app *fiber.App) {
+	cfg := filesystem.Config{
+		Root:       http.FS(assets),
+		PathPrefix: "dist",
+	}
+	app.Use("/", filesystem.New(cfg))
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateFilesystemMiddleware(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `	cfg := static.Config{
+		FS:         assets,
+		PathPrefix: "dist",
+	}`)
+	assert.Contains(t, content, "\t// TODO: v3 takes the PathPrefix of the file system as the root of static.New\n\tapp.Use(\"/\", static.New(\"\", cfg))\n")
+}
