@@ -35,3 +35,54 @@ var _ = basicauth.New(basicauth.Config{
 	assert.Contains(t, content, `Authorizer: func(u, p string, _ fiber.Ctx) bool`)
 	assert.Contains(t, buf.String(), "Migrating basicauth authorizer")
 }
+
+// An Authorizer given as a function name is wrapped, one already migrated is left alone, so
+// a second run changes nothing, and an Authorizer of the project's own type stays.
+func Test_MigrateBasicauthAuthorizer_Shapes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
+)
+
+type opts struct{ Authorizer func(string, string) bool }
+
+func check(user, pass string) bool { return user == pass }
+
+var (
+	_ = opts{Authorizer: func(u, p string) bool { return true }}
+	_ = basicauth.New(basicauth.Config{Authorizer: check})
+	_ = basicauth.New(basicauth.Config{Authorizer: func(u, p string) bool { return u == p }})
+)
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateBasicauthAuthorizer(newCmd(&buf), dir, nil, nil))
+
+	want := `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
+)
+
+type opts struct{ Authorizer func(string, string) bool }
+
+func check(user, pass string) bool { return user == pass }
+
+var (
+	_ = opts{Authorizer: func(u, p string) bool { return true }}
+	_ = basicauth.New(basicauth.Config{Authorizer: func(user, pass string, _ fiber.Ctx) bool { return check(user, pass) }})
+	_ = basicauth.New(basicauth.Config{Authorizer: func(u, p string, _ fiber.Ctx) bool { return u == p }})
+)
+`
+	assert.Equal(t, want, readFile(t, file))
+
+	buf.Reset()
+	require.NoError(t, v3.MigrateBasicauthAuthorizer(newCmd(&buf), dir, nil, nil))
+	assert.Equal(t, want, readFile(t, file))
+	assert.Empty(t, buf.String())
+}
