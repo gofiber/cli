@@ -16,6 +16,15 @@ const (
 	methodSendFile = "SendFile"
 )
 
+// defaultFiberName is the name new code gives Fiber in a file that does not import it.
+const defaultFiberName = "fiber"
+
+// The predeclared constants that migrations compare values with.
+const (
+	identTrue  = "true"
+	identFalse = "false"
+)
+
 // textEdit replaces content[start:end] with text.
 type textEdit struct {
 	text       string
@@ -69,12 +78,19 @@ func (s *sourceEdits) insertAt(pos token.Pos, text string) {
 }
 
 // apply returns the content with the edits made. Of edits that overlap, the one that starts
-// first is made.
+// first is made. An insertion at the offset where a replacement starts is made too, in
+// front of it.
 func (s *sourceEdits) apply() string {
 	edits := slices.Clone(s.edits)
 	slices.SortStableFunc(edits, func(a, b textEdit) int {
 		if a.start != b.start {
 			return a.start - b.start
+		}
+		if (a.start == a.end) != (b.start == b.end) {
+			if a.start == a.end {
+				return -1
+			}
+			return 1
 		}
 		return b.end - a.end
 	})
@@ -90,6 +106,33 @@ func (s *sourceEdits) apply() string {
 	}
 	parts = append(parts, s.content[last:])
 	return strings.Join(parts, "")
+}
+
+// fiberName returns the name the file gives Fiber. For a file that does not import Fiber it
+// returns defaultFiberName and true: new code that names Fiber needs the import added.
+func (s *sourceEdits) fiberName() (string, bool) {
+	if name := s.importName(renameFiberPath); name != "" {
+		return name, false
+	}
+	return defaultFiberName, true
+}
+
+// noteAbove puts note on a line of its own above the line n starts on, with the indentation
+// of that line, unless the line above holds it already.
+func (s *sourceEdits) noteAbove(n ast.Node, note string) {
+	at := s.offset(n.Pos())
+	lineStart := strings.LastIndexByte(s.content[:at], '\n') + 1
+	indentEnd := lineStart
+	for indentEnd < len(s.content) && (s.content[indentEnd] == ' ' || s.content[indentEnd] == '\t') {
+		indentEnd++
+	}
+	if lineStart > 0 {
+		prevStart := strings.LastIndexByte(s.content[:lineStart-1], '\n') + 1
+		if strings.TrimSpace(s.content[prevStart:lineStart-1]) == note {
+			return
+		}
+	}
+	s.insertAt(s.file.FileStart+token.Pos(lineStart), s.content[lineStart:indentEnd]+note+"\n")
 }
 
 // importName returns the name the file gives the package whose import path matches re, or
@@ -125,4 +168,121 @@ func packageNameOf(path string) string {
 // middlewarePath matches the import path of a middleware of Fiber, at any major version.
 func middlewarePath(name string) *regexp.Regexp {
 	return regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+/middleware/` + regexp.QuoteMeta(name) + `$`)
+}
+
+// ownsLine reports whether e stands on lines of its own: nothing but white space before it
+// on its first line, and nothing but a comma and a line comment behind it on its last. It
+// returns the start of its first line and the end of its last, after the newline.
+func (s *sourceEdits) ownsLine(e ast.Node) (start, end int, ok bool) {
+	c := s.content
+	start = s.offset(e.Pos())
+	for start > 0 && (c[start-1] == ' ' || c[start-1] == '\t') {
+		start--
+	}
+	if start > 0 && c[start-1] != '\n' {
+		return 0, 0, false
+	}
+	end = s.offset(e.End())
+	for end < len(c) && (c[end] == ' ' || c[end] == '\t') {
+		end++
+	}
+	if end < len(c) && c[end] == ',' {
+		end++
+	}
+	for end < len(c) && (c[end] == ' ' || c[end] == '\t') {
+		end++
+	}
+	if strings.HasPrefix(c[end:], "//") {
+		for end < len(c) && c[end] != '\n' {
+			end++
+		}
+	}
+	if end >= len(c) || c[end] != '\n' {
+		return 0, 0, false
+	}
+	return start, end + 1, true
+}
+
+// dropElements removes the elements of lit for which drop reports true, with the comma
+// and a line comment behind them. A non-empty note takes the place of its element: on the
+// element's line in a literal whose elements stand on lines of their own, above the line
+// of the literal otherwise. A literal left with neither elements nor notes is written as
+// {}, and one written on a single line has its kept elements joined anew.
+func (s *sourceEdits) dropElements(lit *ast.CompositeLit, drop func(i int) (bool, string)) {
+	type dropped struct {
+		note       string
+		start, end int
+		ownLine    bool
+	}
+	var gone []dropped
+	var kept []string
+	ownLines, notes := true, false
+	for i, e := range lit.Elts {
+		ok, note := drop(i)
+		if !ok {
+			kept = append(kept, s.text(e))
+			continue
+		}
+		start, end, own := s.ownsLine(e)
+		ownLines = ownLines && own
+		notes = notes || note != ""
+		gone = append(gone, dropped{note: note, start: start, end: end, ownLine: own})
+	}
+	if len(gone) == 0 {
+		return
+	}
+	switch {
+	case ownLines && (len(kept) > 0 || notes):
+		for _, g := range gone {
+			text := ""
+			if g.note != "" {
+				indentEnd := g.start
+				for indentEnd < len(s.content) && (s.content[indentEnd] == ' ' || s.content[indentEnd] == '\t') {
+					indentEnd++
+				}
+				text = s.content[g.start:indentEnd] + g.note + "\n"
+			}
+			s.edits = append(s.edits, textEdit{start: g.start, end: g.end, text: text})
+		}
+	default:
+		for _, g := range gone {
+			if g.note != "" {
+				s.noteAbove(lit, g.note)
+			}
+		}
+		s.edits = append(s.edits, textEdit{
+			start: s.offset(lit.Lbrace) + 1,
+			end:   s.offset(lit.Rbrace),
+			text:  strings.Join(kept, ", "),
+		})
+	}
+}
+
+// parents maps each node of the file to the node that holds it.
+func (s *sourceEdits) parents() map[ast.Node]ast.Node {
+	parents := map[ast.Node]ast.Node{}
+	var stack []ast.Node
+	ast.Inspect(s.file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		if len(stack) > 0 {
+			parents[n] = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		return true
+	})
+	return parents
+}
+
+// lineIndent returns the white space that the line n starts on begins with.
+func (s *sourceEdits) lineIndent(n ast.Node) string {
+	at := s.offset(n.Pos())
+	start := strings.LastIndexByte(s.content[:at], '\n') + 1
+	end := start
+	for end < at && (s.content[end] == ' ' || s.content[end] == '\t') {
+		end++
+	}
+	return s.content[start:end]
 }
