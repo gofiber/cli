@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -33,9 +34,15 @@ const releaseComment = "// Important: Manual cleanup required"
 // including support for custom import aliases. It does not currently track stores
 // that are passed via parameters, returned from functions, or stored in structs.
 func MigrateSessionRelease(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		// Quick check: does file import session package?
-		if !strings.Contains(content, "middleware/session") {
+	stores, err := packageSessionStores(cwd)
+	if err != nil {
+		return err
+	}
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		// Quick check: does the file import the session package, or use a store that
+		// another file of its package declares?
+		packageStores := stores[filepath.Dir(rel)]
+		if !strings.Contains(content, "middleware/session") && len(packageStores) == 0 {
 			return content
 		}
 
@@ -45,7 +52,7 @@ func MigrateSessionRelease(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		}
 
 		// Use type-based approach to find Store.Get() calls
-		result, err := addReleaseCallsWithTypes(content, cwd)
+		result, err := addReleaseCallsWithTypes(content, packageStores)
 		if err != nil {
 			// Fallback: return original content if type checking fails
 			return content
@@ -73,14 +80,14 @@ type releasePoint struct {
 }
 
 // addReleaseCallsWithTypes adds defer Release() statements for Store.Get() calls
-func addReleaseCallsWithTypes(content, _ string) (string, error) {
+func addReleaseCallsWithTypes(content string, packageStores map[string]bool) (string, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "temp.go", content, parser.ParseComments)
 	if err != nil {
 		return "", fmt.Errorf("parse file: %w", err)
 	}
 
-	points := findReleasePoints(file, fset, content)
+	points := findReleasePoints(file, fset, content, packageStores)
 	if len(points) == 0 {
 		return content, nil
 	}
@@ -89,7 +96,7 @@ func addReleaseCallsWithTypes(content, _ string) (string, error) {
 }
 
 // findReleasePoints analyzes the AST to find Store.Get() calls
-func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releasePoint {
+func findReleasePoints(file *ast.File, fset *token.FileSet, src string, packageStores map[string]bool) []releasePoint {
 	var points []releasePoint
 
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -122,7 +129,8 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 			return true
 		}
 
-		if !isSessionStoreInFunction(src, ident.Name, fset, assign) && !isPackageSessionStore(file, ident) {
+		if !isSessionStoreInFunction(src, ident.Name, fset, assign) && !isPackageSessionStore(file, ident) &&
+			!isPackageStore(ident, packageStores) {
 			return true
 		}
 
