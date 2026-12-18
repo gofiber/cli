@@ -114,3 +114,47 @@ var _ = encryptcookie.New(encryptcookie.Config{
 	assert.Equal(t, input, content)
 	assert.Empty(t, buf.String())
 }
+
+// v3 binds an encrypted cookie to its name: the encryptor and the decryptor take it first,
+// and so do EncryptCookie and DecryptCookie, which a custom function passes it to.
+func Test_MigrateEncryptcookieConfig_CookieName(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
+)
+
+func register(app *fiber.App, key string) {
+	app.Use(encryptcookie.New(encryptcookie.Config{
+		Key: key,
+		Encryptor: func(decryptedString, key string) (string, error) {
+			return encryptcookie.EncryptCookie(decryptedString, key)
+		},
+		Decryptor: func(encryptedString, key string) (string, error) {
+			return encryptcookie.DecryptCookie(encryptedString, key)
+		},
+	}))
+}
+
+func seal(value, key string) (string, error) {
+	return encryptcookie.EncryptCookie(value, key)
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateEncryptcookieConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t\tEncryptor: func(name string, decryptedString, key string) (string, error) {\n\t\t\treturn encryptcookie.EncryptCookie(name, decryptedString, key)\n")
+	assert.Contains(t, content, "\t\tDecryptor: func(name string, encryptedString, key string) (string, error) {\n\t\t\treturn encryptcookie.DecryptCookie(name, encryptedString, key)\n")
+	assert.Contains(t, content, "\t// TODO: v3 takes the name of the cookie first, and binds the encrypted value to it\n\treturn encryptcookie.EncryptCookie(value, key)\n")
+	assert.Contains(t, buf.String(), "Migrating encryptcookie middleware configs")
+
+	require.NoError(t, v3.MigrateEncryptcookieConfig(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
