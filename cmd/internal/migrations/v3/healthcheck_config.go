@@ -19,6 +19,11 @@ var healthcheckPath = middlewarePath("healthcheck")
 const healthcheckUseNote = "// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, " +
 	"healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use"
 
+// healthcheckVarNote is put above the liveness route that replaces a Use of the
+// healthcheck with a config the migration cannot take apart.
+const healthcheckVarNote = "// TODO: v3 serves one probe per route: this keeps the liveness probe of %s; " +
+	"register the readiness probe with app.Get(%s.ReadinessEndpoint, healthcheck.New(...))"
+
 // healthcheckConfigNote is put above a v2 config of the healthcheck that is not used where the
 // migration can split it: it keeps the liveness probe only.
 const healthcheckConfigNote = "// TODO: v3 serves one probe per route: this config keeps the liveness probe; " +
@@ -65,16 +70,36 @@ func migrateHealthcheckContent(content string) string {
 			return true
 		}
 		sel, ok := use.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Use" || len(use.Args) == 0 || len(use.Args) > 2 {
+		if !ok || sel.Sel.Name != "Use" || len(use.Args) == 0 {
 			return true
 		}
 		newCall, ok := use.Args[len(use.Args)-1].(*ast.CallExpr)
 		if !ok || !isPkgSelector(newCall.Fun, hc, funcNew) {
 			return true
 		}
+		// The arguments in front of the healthcheck: a path prefix first, if it is a
+		// string, a name or a sum, then the middleware that ran in front of it.
+		before := use.Args[:len(use.Args)-1]
 		prefix := ""
-		if len(use.Args) == 2 {
-			prefix = src.text(use.Args[0])
+		if len(before) > 0 {
+			switch before[0].(type) {
+			case *ast.BasicLit, *ast.Ident, *ast.SelectorExpr, *ast.BinaryExpr:
+				prefix = src.text(before[0])
+				before = before[1:]
+			}
+		}
+		recv := src.text(sel.X)
+		indent := src.lineIndent(stmt)
+		lead := ""
+		if len(before) > 0 {
+			args := make([]string, 0, len(before)+1)
+			if prefix != "" {
+				args = append(args, prefix)
+			}
+			for _, a := range before {
+				args = append(args, src.text(a))
+			}
+			lead = fmt.Sprintf("%s.Use(%s)\n%s", recv, strings.Join(args, ", "), indent)
 		}
 
 		var lit *ast.CompositeLit
@@ -85,14 +110,20 @@ func migrateHealthcheckContent(content string) string {
 				lit = l
 				break
 			}
-			fallthrough
+			// A config the migration cannot take apart keeps the liveness probe, on its
+			// route, rather than a healthcheck mounted on every path.
+			path := hc + ".LivenessEndpoint"
+			if prefix != "" {
+				path = joinPath(prefix, path)
+			}
+			note := fmt.Sprintf(healthcheckVarNote, src.text(newCall.Args[0]), hc)
+			src.replace(stmt, fmt.Sprintf("%s%s\n%s%s.Get(%s, %s)", lead, note, indent, recv, path, src.text(newCall)))
+			return false
 		default:
 			src.noteAbove(stmt, healthcheckUseNote)
 			return false
 		}
 
-		recv := src.text(sel.X)
-		indent := src.lineIndent(stmt)
 		live := healthcheckRoute{endpoint: hc + ".LivenessEndpoint"}
 		ready := healthcheckRoute{endpoint: hc + ".ReadinessEndpoint"}
 		if lit != nil {
@@ -118,7 +149,7 @@ func migrateHealthcheckContent(content string) string {
 				}
 			}
 		}
-		src.replace(stmt, live.text(recv, prefix, hc, indent)+"\n"+indent+ready.text(recv, prefix, hc, indent))
+		src.replace(stmt, lead+live.text(recv, prefix, hc, indent)+"\n"+indent+ready.text(recv, prefix, hc, indent))
 		return false
 	})
 
