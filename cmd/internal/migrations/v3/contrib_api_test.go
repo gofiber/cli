@@ -55,3 +55,32 @@ func register(app *fiber.App) {
 	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
 }
+
+// The sentry of contrib for v3 needs a sentry-go without Scope.SetExtra.
+func Test_MigrateContribAPI_SentryExtra(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	fibersentry "github.com/gofiber/contrib/v3/sentry"
+	"github.com/getsentry/sentry-go"
+	"github.com/gofiber/fiber/v3"
+)
+
+func handler(c fiber.Ctx) error {
+	if hub := fibersentry.GetHubFromContext(c); hub != nil {
+		hub.WithScope(func(scope *sentry.Scope) {
+			scope.SetExtra("path", c.Path())
+		})
+	}
+	return nil
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateContribAPI(newCmd(&buf), dir, nil, nil))
+	assert.Contains(t, readFile(t, file), "\t\t\t// TODO: the sentry of contrib for v3 needs sentry-go v0.46 or later, which has no Scope.SetExtra: use SetAttributes\n"+
+		"\t\t\tscope.SetExtra(\"path\", c.Path())\n")
+}
