@@ -1,6 +1,7 @@
 package v3
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -216,4 +217,111 @@ func main() {
 	// Unknown packages should remain unchanged (they're v1/unversioned)
 	assert.Contains(t, result, `"github.com/gofiber/storage/aerospike"`)
 	assert.Contains(t, result, `"github.com/gofiber/storage/nats"`)
+}
+
+// The Storage of Fiber v3 has methods with a context, which a storage module of an older
+// release lacks: a requirement of such a release moves up to the first that has them, unless
+// a replace says where the module comes from. A requirement of an older major moves to the
+// major the imports moved to, and a newer major stays.
+func Test_MigrateStorageVersions_GoMod(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	main := `package main
+
+import (
+	"github.com/gofiber/storage/minio"
+	"github.com/gofiber/storage/mongodb/v3"
+	"github.com/gofiber/storage/mysql"
+	"github.com/gofiber/storage/postgres/v3"
+	"github.com/gofiber/storage/redis/v3"
+)
+
+var _, _, _, _, _ = minio.New, mongodb.New, mysql.New, postgres.New, redis.New
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(main), 0o600))
+	goMod := `module example
+
+go 1.25
+
+require (
+	github.com/gofiber/fiber/v3 v3.8.0
+	github.com/gofiber/storage/minio v0.3.0
+	github.com/gofiber/storage/mongodb/v3 v3.0.1
+	github.com/gofiber/storage/mysql v1.3.2 // indirect
+	github.com/gofiber/storage/postgres/v3 v3.5.0
+	github.com/gofiber/storage/redis/v3 v3.1.0
+)
+
+replace github.com/gofiber/storage/minio => ../minio
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600))
+
+	var buf bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	require.NoError(t, MigrateStorageVersions(cmd, dir, nil, nil))
+
+	data, err := os.ReadFile(filepath.Join(dir, "main.go")) // #nosec G304
+	require.NoError(t, err)
+	result := string(data)
+	assert.Contains(t, result, `"github.com/gofiber/storage/mongodb/v3"`)
+	assert.Contains(t, result, `"github.com/gofiber/storage/mysql/v2"`)
+
+	data, err = os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, `module example
+
+go 1.25
+
+require (
+	github.com/gofiber/fiber/v3 v3.8.0
+	github.com/gofiber/storage/minio v0.3.0
+	github.com/gofiber/storage/mongodb/v3 v3.0.1
+	github.com/gofiber/storage/mysql/v2 v2.2.0 // indirect
+	github.com/gofiber/storage/postgres/v3 v3.5.0
+	github.com/gofiber/storage/redis/v3 v3.3.0
+)
+
+replace github.com/gofiber/storage/minio => ../minio
+`, string(data))
+	assert.Contains(t, buf.String(), "Migrated storage package versions")
+
+	// a second run leaves the files as they are
+	buf.Reset()
+	require.NoError(t, MigrateStorageVersions(cmd, dir, nil, nil))
+	again, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, string(data), string(again))
+	assert.Empty(t, buf.String())
+}
+
+// A requirement of the module of the new major that the go.mod has already is the one that
+// stays: the requirement of the old major goes with go mod tidy.
+func Test_MigrateStorageVersions_GoModBothMajors(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(`package main
+
+import "github.com/gofiber/storage/redis/v3"
+
+var _ = redis.New
+`), 0o600))
+	goMod := `module example
+
+go 1.25
+
+require (
+	github.com/gofiber/storage/redis v1.3.4
+	github.com/gofiber/storage/redis/v3 v3.4.0
+)
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600))
+
+	require.NoError(t, MigrateStorageVersions(&cobra.Command{}, dir, nil, nil))
+
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, goMod, string(data))
 }
