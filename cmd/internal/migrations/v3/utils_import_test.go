@@ -153,7 +153,8 @@ func foo(t *testing.T) {
 
 	content := readFile(t, file)
 	assert.NotContains(t, content, "github.com/gofiber/utils/v2\"")
-	assert.Contains(t, content, "github.com/stretchr/testify/assert")
-	assert.Contains(t, content, "assert.Equal(")
+	// v2's AssertEqual stopped the test with tb.Fatal, as require does; assert goes on.
+	assert.Contains(t, content, "github.com/stretchr/testify/require")
+	assert.Contains(t, content, "require.Equal(t, 1, 1)")
 	assert.NotContains(t, content, "utils.")
 }

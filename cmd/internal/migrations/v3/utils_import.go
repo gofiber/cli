@@ -17,10 +17,10 @@ import (
 var (
 	fiberUtilsPath  = regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+/utils$`)
 	stringsPath     = regexp.MustCompile(`^strings$`)
-	testifyAssert   = regexp.MustCompile(`^github\.com/stretchr/testify/assert$`)
+	testifyRequire  = regexp.MustCompile(`^github\.com/stretchr/testify/require$`)
 	utilsRenamedTo  = map[string]string{"TrimBytes": "Trim", "TrimLeftBytes": "TrimLeft", "TrimRightBytes": "TrimRight", "EqualFoldBytes": "EqualFold", "GetString": "ToString"}
 	utilsV3Path     = "github.com/gofiber/utils/v2"
-	testifyAssertV1 = "github.com/stretchr/testify/assert"
+	testifyRequireV = "github.com/stretchr/testify/require"
 )
 
 // MigrateUtilsImport moves the utils package of Fiber v2 to github.com/gofiber/utils/v2.
@@ -34,7 +34,7 @@ var (
 //     string(s), and AddTrailingSlash(s), which v3 dropped, is strings.TrimSuffix(s, "/")
 //     followed by "/".
 //   - The Timestamp variable is the Timestamp function, and an atomic load of it a call.
-//   - AssertEqual is assert.Equal of testify.
+//   - AssertEqual, which stopped the test with tb.Fatal, is require.Equal of testify.
 func MigrateUtilsImport(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, migrateUtilsContent)
 	if err != nil {
@@ -76,10 +76,10 @@ func migrateUtilsContent(content string) string {
 	if stringsName == "" {
 		stringsName = "strings"
 	}
-	assertName := src.importName(testifyAssert)
-	needAssert := false
-	if assertName == "" {
-		assertName = "assert"
+	requireName := src.importName(testifyRequire)
+	needRequire := false
+	if requireName == "" {
+		requireName = "require"
 	}
 	parents := src.parents()
 
@@ -133,8 +133,8 @@ func migrateUtilsContent(content string) string {
 					src.replace(n, utils+".Timestamp()")
 				}
 			case "AssertEqual":
-				src.replace(n, assertName+".Equal")
-				needAssert = true
+				src.replace(n, requireName+".Equal")
+				needRequire = true
 			}
 		}
 		return true
@@ -144,8 +144,8 @@ func migrateUtilsContent(content string) string {
 	if needStrings && src.importName(stringsPath) == "" {
 		out = addImport(out, "strings")
 	}
-	if needAssert && src.importName(testifyAssert) == "" {
-		out = addImport(out, testifyAssertV1)
+	if needRequire && src.importName(testifyRequire) == "" {
+		out = addImport(out, testifyRequireV)
 	}
 	return out
 }
