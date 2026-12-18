@@ -42,7 +42,7 @@ func migrateCompressedFileSuffixContent(content string) string {
 	if !strings.Contains(content, "CompressedFileSuffix") {
 		return content
 	}
-	src, ok := parseForEdits(content)
+	src, ok := parseForEditsResolved(content)
 	if !ok {
 		return content
 	}
@@ -72,7 +72,7 @@ func migrateCompressedFileSuffixContent(content string) string {
 			if len(n.Lhs) != 1 || len(n.Rhs) != 1 {
 				return true
 			}
-			if sel, ok := n.Lhs[0].(*ast.SelectorExpr); ok && sel.Sel.Name == "CompressedFileSuffix" {
+			if sel, ok := n.Lhs[0].(*ast.SelectorExpr); ok && sel.Sel.Name == "CompressedFileSuffix" && isFiberConfig(sel.X, fiber) {
 				src.replace(sel.Sel, "CompressedFileSuffixes")
 				src.insertAt(n.Rhs[0].Pos(), `map[string]string{"gzip": `)
 				src.insertAt(n.Rhs[0].End(), "}")

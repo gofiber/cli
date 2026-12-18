@@ -129,3 +129,62 @@ func main() {
 	require.NoError(t, v3.MigrateTrustedProxyConfig(newCmd(&buf), dir, nil, nil))
 	assert.Equal(t, 1, strings.Count(readFile(t, file), "TODO: v3 reads ProxyHeader"))
 }
+
+// A field of the project's own settings that happens to share a name with a field of v2's
+// fiber.Config is not renamed: only a selector on a fiber.Config is.
+func Test_MigrateTrustedProxyConfig_OnlyFiberConfig(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+type settings struct {
+	TrustedProxies          []string
+	EnableTrustedProxyCheck bool
+	CompressedFileSuffix    string
+}
+
+func newApp(cfg settings, base fiber.Config) *fiber.App {
+	conf := fiber.Config{
+		EnableTrustedProxyCheck: cfg.EnableTrustedProxyCheck,
+		TrustedProxies:          cfg.TrustedProxies,
+		CompressedFileSuffix:    cfg.CompressedFileSuffix,
+	}
+	base.TrustedProxies = cfg.TrustedProxies
+	base.CompressedFileSuffix = cfg.CompressedFileSuffix
+	app := fiber.New(conf)
+	_ = app.Config().EnableTrustedProxyCheck
+	return app
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateTrustedProxyConfig(newCmd(&buf), dir, nil, nil))
+	require.NoError(t, v3.MigrateAppConfigFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+type settings struct {
+	TrustedProxies          []string
+	EnableTrustedProxyCheck bool
+	CompressedFileSuffix    string
+}
+
+func newApp(cfg settings, base fiber.Config) *fiber.App {
+	conf := fiber.Config{
+		TrustProxy:             cfg.EnableTrustedProxyCheck,
+		TrustProxyConfig:       fiber.TrustProxyConfig{Proxies: cfg.TrustedProxies},
+		CompressedFileSuffixes: map[string]string{"gzip": cfg.CompressedFileSuffix},
+	}
+	base.TrustProxyConfig.Proxies = cfg.TrustedProxies
+	base.CompressedFileSuffixes = map[string]string{"gzip": cfg.CompressedFileSuffix}
+	app := fiber.New(conf)
+	_ = app.Config().TrustProxy
+	return app
+}
+`, readFile(t, file))
+}
