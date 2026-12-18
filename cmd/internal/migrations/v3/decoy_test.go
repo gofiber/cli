@@ -152,6 +152,7 @@ func Test_Migrations_LeaveOtherConfigs(t *testing.T) {
 		"MiddlewareLocals":    v3.MigrateMiddlewareLocals,
 		"DefaultNotes":        v3.MigrateDefaultNotes,
 		"FaviconConfig":       v3.MigrateFaviconConfig,
+		"ContribAPI":          v3.MigrateContribAPI,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

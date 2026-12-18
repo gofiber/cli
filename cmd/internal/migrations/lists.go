@@ -89,6 +89,7 @@ var Migrations = []Migration{
 			v3migrations.MigrateKeyAuthConfig,
 			v3migrations.MigrateJWTExtractor,
 			v3migrations.MigratePasetoExtractor,
+			v3migrations.MigrateContribAPI,
 			v3migrations.MigrateTimeoutConfig,
 			v3migrations.MigrateBasicauthAuthorizer,
 			v3migrations.MigrateBasicauthConfig,
