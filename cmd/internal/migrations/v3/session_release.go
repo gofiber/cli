@@ -436,7 +436,7 @@ func isPackageSessionStore(file *ast.File, ident *ast.Ident) bool {
 		if err != nil || !sessionPath.MatchString(path) {
 			continue
 		}
-		name := "session"
+		name := mwSession
 		if spec.Name != nil {
 			name = spec.Name.Name
 		}

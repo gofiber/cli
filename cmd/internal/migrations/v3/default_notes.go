@@ -24,13 +24,14 @@ type defaultNote struct {
 const (
 	mwCache         = "cache"
 	mwCSRF          = "csrf"
+	mwSession       = "session"
 	mwRequestID     = "requestid"
 	fieldExpiration = "Expiration"
 )
 
 var defaultNotes = []defaultNote{
 	{
-		mw: "session", fn: "NewStore", fields: []string{"IdleTimeout", fieldExpiration},
+		mw: mwSession, fn: "NewStore", fields: []string{"IdleTimeout", fieldExpiration},
 		note: "// TODO: v3 ends a session after 30 minutes without a request, where v2 kept it for 24 hours: set IdleTimeout to keep it longer",
 	},
 	{
