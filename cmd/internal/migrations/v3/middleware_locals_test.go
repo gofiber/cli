@@ -33,6 +33,7 @@ func handler(c fiber.Ctx) error {
     _ = ok
     return nil
 }`)
+	writeMiddlewareSetup(t, dir)
 
 	var buf bytes.Buffer
 	cmd := newCmd(&buf)
@@ -40,7 +41,8 @@ func handler(c fiber.Ctx) error {
 
 	content := readFile(t, file)
 	assert.Contains(t, content, `id := requestid.FromContext(c)`)
-	assert.Contains(t, content, `csrfToken, ok := csrf.TokenFromContext(c), true`)
+	// v2's ok said whether the middleware had set the value; FromContext returns "" then.
+	assert.Contains(t, content, `csrfToken, ok := csrf.TokenFromContext(c), csrf.TokenFromContext(c) != ""`)
 	assert.Contains(t, content, `token := keyauth.TokenFromContext(c)`)
 	assert.Contains(t, buf.String(), "Migrating middleware locals")
 }
@@ -60,13 +62,14 @@ func handler(c fiber.Ctx) error {
     _ = ok
     return nil
 }`)
+	writeMiddlewareSetup(t, dir)
 
 	var buf bytes.Buffer
 	cmd := newCmd(&buf)
 	require.NoError(t, v3.MigrateMiddlewareLocals(cmd, dir, nil, nil))
 
 	contentAfterFirstRun := readFile(t, file)
-	assert.Contains(t, contentAfterFirstRun, `csrfToken, ok := csrf.TokenFromContext(c), true`)
+	assert.Contains(t, contentAfterFirstRun, `csrfToken, ok := csrf.TokenFromContext(c), csrf.TokenFromContext(c) != ""`)
 	assert.Contains(t, buf.String(), "Migrating middleware locals")
 
 	buf.Reset()
@@ -454,4 +457,78 @@ var _ = csrf.New(csrf.Config{
 	assert.NotContains(t, content, `"csrf_token"`)
 	_, err = parser.ParseFile(token.NewFileSet(), file, content, parser.AllErrors)
 	require.NoError(t, err)
+}
+
+// writeMiddlewareSetup adds to dir a file that makes the requestid, keyauth and basicauth
+// middlewares with their default keys, and csrf with the ContextKey "csrf".
+func writeMiddlewareSetup(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "setup.go"), []byte(`package main
+
+import (
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/basicauth"
+	"github.com/gofiber/fiber/v2/middleware/csrf"
+	"github.com/gofiber/fiber/v2/middleware/keyauth"
+	"github.com/gofiber/fiber/v2/middleware/requestid"
+)
+
+func setup(app *fiber.App) {
+	app.Use(requestid.New())
+	app.Use(keyauth.New())
+	app.Use(basicauth.New(basicauth.Config{}))
+	app.Use(csrf.New(csrf.Config{ContextKey: "csrf"}))
+}
+`), 0o600))
+}
+
+// The keys of v2's middlewares are only taken for theirs in a project that uses the
+// middleware: a key the app sets itself stays a key of Locals. A value v3 does not expose,
+// the basicauth password, is left with a note, and the imports the new calls need are added.
+func Test_MigrateMiddlewareLocals_OnlyUsedMiddlewares(t *testing.T) {
+	t.Parallel()
+
+	own := t.TempDir()
+	ownFile := writeTempFile(t, own, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func handler(c fiber.Ctx) error {
+	tok, _ := c.Locals("token").(string)
+	return c.JSON(fiber.Map{"t": tok, "u": c.Locals("username"), "s": c.Locals("session")})
+}
+`)
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&buf), own, nil, nil))
+	assert.Contains(t, readFile(t, ownFile), "\ttok, _ := c.Locals(\"token\").(string)\n")
+	assert.Contains(t, readFile(t, ownFile), `fiber.Map{"t": tok, "u": c.Locals("username"), "s": c.Locals("session")}`)
+
+	used := t.TempDir()
+	writeMiddlewareSetup(t, used)
+	require.NoError(t, os.WriteFile(filepath.Join(used, "rid.go"), []byte(`package main
+
+import "github.com/gofiber/fiber/v2/middleware/requestid"
+
+var _ = requestid.New(requestid.Config{ContextKey: "rid"})
+`), 0o600))
+	file := writeTempFile(t, used, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func handler(c fiber.Ctx) error {
+	rid, ok := c.Locals("rid").(string)
+	pass := c.Locals("password")
+	c.Locals("requestid", "set by the app")
+	return c.JSON(fiber.Map{"rid": rid, "ok": ok, "pass": pass, "user": c.Locals("username")})
+}
+`)
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&buf), used, nil, nil))
+	content := readFile(t, file)
+	assert.Contains(t, content, "\trid, ok := requestid.FromContext(c), requestid.FromContext(c) != \"\"\n")
+	assert.Contains(t, content, "\t// TODO: v3's basicauth middleware does not expose the password\n\tpass := c.Locals(\"password\")\n")
+	assert.Contains(t, content, "\tc.Locals(\"requestid\", \"set by the app\")\n")
+	assert.Contains(t, content, `"user": basicauth.UsernameFromContext(c)`)
+	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3/middleware/basicauth\"\n")
+	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3/middleware/requestid\"\n")
+	assert.NotContains(t, readFile(t, filepath.Join(used, "rid.go")), "ContextKey")
 }
