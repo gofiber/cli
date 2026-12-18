@@ -79,3 +79,81 @@ func main() {
 	assert.Contains(t, content, "s.ListenMutualTLSWithCertificate(")
 	assert.NotContains(t, buf.String(), "Migrating listen methods")
 }
+
+// Each TLS helper of v2 is a Listen with the ListenConfig that sets up the same TLS.
+func Test_MigrateListenMethods_ListenConfig(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func main() {
+	app := fiber.New()
+	var cert tls.Certificate
+	pool := x509.NewCertPool()
+	_ = app.ListenTLS(":443", "cert.pem", "key.pem")
+	_ = app.ListenMutualTLS(":443", "cert.pem", "key.pem", "ca.pem")
+	_ = app.ListenTLSWithCertificate(":443", cert)
+	_ = app.ListenMutualTLSWithCertificate(":443", cert, pool)
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateListenMethods(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func main() {
+	app := fiber.New()
+	var cert tls.Certificate
+	pool := x509.NewCertPool()
+	_ = app.Listen(":443", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem"})
+	_ = app.Listen(":443", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem", CertClientFile: "ca.pem"})
+	_ = app.Listen(":443", fiber.ListenConfig{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}})
+	_ = app.Listen(":443", fiber.ListenConfig{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool}})
+}
+`, readFile(t, file))
+	assert.Equal(t, "Migrating listen methods\n", buf.String())
+}
+
+// The app may come from another package, the file may give Fiber another name, and it
+// may not import crypto/tls: the imports the new code needs are added.
+func Test_MigrateListenMethods_Imports(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"example.com/app/server"
+	"example.com/app/certs"
+)
+
+func main() {
+	s := server.New()
+	_ = s.App.ListenTLSWithCertificate(":443", certs.Load())
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateListenMethods(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t_ = s.App.Listen(\":443\", fiber.ListenConfig{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certs.Load()}}})\n")
+	assert.Contains(t, content, "\t\"crypto/tls\"\n")
+	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3\"\n")
+}
