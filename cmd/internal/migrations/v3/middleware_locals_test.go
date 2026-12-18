@@ -532,3 +532,140 @@ func handler(c fiber.Ctx) error {
 	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3/middleware/requestid\"\n")
 	assert.NotContains(t, readFile(t, filepath.Join(used, "rid.go")), "ContextKey")
 }
+
+// The jwt middleware of contrib v3 keeps the token out of Locals: the c.Locals("user").(*jwt.Token)
+// of v2's README reads nil, and its assertion panics. A read asserted to the token of golang-jwt
+// becomes jwtware.FromContext, which returns the token already; a read of another type under the
+// same key is the app's own value, and a read without an assertion gets a note.
+func Test_MigrateMiddlewareLocals_ContribJWT(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	setupFile := writeTempFile(t, dir, `package main
+
+import (
+	jwtware "github.com/gofiber/contrib/v3/jwt"
+	"github.com/gofiber/fiber/v3"
+)
+
+func setup(app *fiber.App) {
+	app.Use(jwtware.New(jwtware.Config{
+		SigningKey: jwtware.SigningKey{Key: []byte("secret")},
+		ContextKey: "token",
+	}))
+}
+`)
+	handlers := filepath.Join(dir, "handlers.go")
+	require.NoError(t, os.WriteFile(handlers, []byte(`package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+type User struct{ Name string }
+
+func restricted(c fiber.Ctx) error {
+	user := c.Locals("token").(*jwt.Token)
+	token, ok := c.Locals("token").(*jwt.Token)
+	other, isUser := c.Locals("token").(*User)
+	raw := c.Locals("token")
+	_, _, _, _, _, _ = user, token, ok, other, isUser, raw
+	return nil
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateMiddlewareLocals(cmd, dir, nil, nil))
+
+	assert.NotContains(t, readFile(t, setupFile), "ContextKey")
+	content := readFile(t, handlers)
+	assert.Contains(t, content, "\tuser := jwtware.FromContext(c)\n")
+	assert.Contains(t, content, "\ttoken, ok := jwtware.FromContext(c), jwtware.FromContext(c) != nil\n")
+	assert.Contains(t, content, "\tother, isUser := c.Locals(\"token\").(*User)\n")
+	assert.Contains(t, content, "\t// TODO: v3's jwt middleware keeps the token out of Locals: read it with jwtware.FromContext(c)\n\traw := c.Locals(\"token\")\n")
+	assert.Contains(t, content, `jwtware "github.com/gofiber/contrib/v3/jwt"`)
+	assert.Contains(t, buf.String(), "Migrating middleware locals")
+
+	// a second run leaves the files as they are
+	require.NoError(t, v3.MigrateMiddlewareLocals(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, handlers))
+}
+
+// The paseto middleware of contrib v3 keeps the payload out of Locals, and has no
+// DefaultContextKey. pasetoware.FromContext returns the payload as an any, as Locals did, so the
+// assertion of a read stays.
+func Test_MigrateMiddlewareLocals_ContribPaseto(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/contrib/v3/paseto"
+	"github.com/gofiber/fiber/v3"
+)
+
+func setup(app *fiber.App) {
+	app.Use(pasetoware.New(pasetoware.Config{
+		SymmetricKey: []byte("symmetric-key-of-32-bytes-length"),
+		ContextKey:   pasetoware.DefaultContextKey,
+	}))
+}
+
+func restricted(c fiber.Ctx) error {
+	payload := c.Locals(pasetoware.DefaultContextKey).(string)
+	data, ok := c.Locals("auth-token").(string)
+	_, _, _ = payload, data, ok
+	return nil
+}
+
+func fake(c fiber.Ctx) {
+	c.Locals(pasetoware.DefaultContextKey, "payload")
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateMiddlewareLocals(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\tpayload := pasetoware.FromContext(c).(string)\n")
+	assert.Contains(t, content, "\tdata, ok := pasetoware.FromContext(c).(string)\n")
+	assert.NotContains(t, content, "ContextKey:")
+	assert.Contains(t, content, "\t// TODO: v3's paseto middleware has no DefaultContextKey and keeps the payload out of Locals: read it with pasetoware.FromContext\n\tc.Locals(pasetoware.DefaultContextKey, \"payload\")\n")
+	assert.Contains(t, buf.String(), "Migrating middleware locals")
+
+	require.NoError(t, v3.MigrateMiddlewareLocals(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
+
+// The jwt middlewares of the v2 era asserted to the token of form3tech-oss/jwt-go, whose package
+// is jwt: that read is the middleware's token too.
+func Test_MigrateMiddlewareLocals_ContribJWTLegacyLibrary(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/form3tech-oss/jwt-go"
+	jwtware "github.com/gofiber/contrib/v3/jwt"
+	"github.com/gofiber/fiber/v3"
+)
+
+var _ = jwtware.New
+
+func restricted(c fiber.Ctx) error {
+	user := c.Locals("user").(*jwt.Token)
+	_ = user
+	return nil
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateMiddlewareLocals(cmd, dir, nil, nil))
+	assert.Contains(t, readFile(t, file), "\tuser := jwtware.FromContext(c)\n")
+}
