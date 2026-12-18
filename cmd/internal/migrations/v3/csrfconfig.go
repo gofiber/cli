@@ -12,9 +12,13 @@ import (
 )
 
 func MigrateCSRFConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	reConfig := regexp.MustCompile(`csrf\.Config{`)
 	reSession := regexp.MustCompile(`(?m)\s*SessionKey:\s*[^,\n]+,?\s*(//[^\n]*)?\n`)
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+		name := middlewareImportName(content, mwCSRF)
+		if name == "" {
+			return content
+		}
+		reConfig := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\.Config{`)
 		updated := IterateConfigBlocks(content, reConfig, func(cfg string) string {
 			cfg = strings.ReplaceAll(cfg, "Expiration:", "IdleTimeout:")
 			cfg = reSession.ReplaceAllString(cfg, "")

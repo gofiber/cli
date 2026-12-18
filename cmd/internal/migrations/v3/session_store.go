@@ -18,9 +18,13 @@ var sessionPath = middlewarePath("session")
 // to the Delete and the Reset of a store, which v3 takes, and renames the SetExpiry of a
 // session SetIdleTimeout.
 func MigrateSessionStore(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	reStore := regexp.MustCompile(`(?m)(:=|=)([\t ]*)session\.New\(`)
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		content = reStore.ReplaceAllString(content, `${1}${2}session.NewStore(`)
+		name := middlewareImportName(content, "session")
+		if name == "" {
+			return content
+		}
+		reStore := regexp.MustCompile(`(?m)(:=|=)([\t ]*)` + regexp.QuoteMeta(name) + `\.New\(`)
+		content = reStore.ReplaceAllString(content, `${1}${2}`+name+`.NewStore(`)
 		return migrateSessionCalls(content)
 	})
 	if err != nil {

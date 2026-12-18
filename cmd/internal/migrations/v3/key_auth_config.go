@@ -13,10 +13,14 @@ import (
 )
 
 func MigrateKeyAuthConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	reConfig := regexp.MustCompile(`keyauth\.Config{(?:[^{}]|{[^{}]*})*}`)
 	reAuthScheme := regexp.MustCompile(`(?m)\s*AuthScheme:\s*([^,\n]+)`)
 
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+		name := middlewareImportName(content, "keyauth")
+		if name == "" {
+			return content
+		}
+		reConfig := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\.Config{(?:[^{}]|{[^{}]*})*}`)
 		updated := reConfig.ReplaceAllStringFunc(content, func(cfg string) string {
 			cfg = replaceKeyLookup(cfg, func(indent, val, comma, comment, newline string) string {
 				scheme := "Bearer"

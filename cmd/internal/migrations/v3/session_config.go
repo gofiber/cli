@@ -12,8 +12,12 @@ import (
 )
 
 func MigrateSessionConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	reConfig := regexp.MustCompile(`session\.Config{`)
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+		name := middlewareImportName(content, "session")
+		if name == "" {
+			return content
+		}
+		reConfig := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\.Config{`)
 		return IterateConfigBlocks(content, reConfig, func(cfg string) string {
 			return strings.ReplaceAll(cfg, "Expiration:", "IdleTimeout:")
 		})

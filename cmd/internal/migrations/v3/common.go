@@ -485,6 +485,22 @@ func identHasTypePattern(src, ident, typ string) bool {
 	return re.MatchString(src)
 }
 
+// middlewareImportName returns the name content gives the middleware of Fiber named mw, at
+// any major version, or "" when it does not import it, or only for its side effects. A
+// migration that finds the config of a middleware by its text changes only such a file, and
+// the configs under that name: the app may have a package of the same name.
+func middlewareImportName(content, mw string) string {
+	re := regexp.MustCompile(`(?m)^\s*(?:import\s+)?(?:([\w.]+)\s+)?"github\.com/gofiber/fiber/v\d+/middleware/` + regexp.QuoteMeta(mw) + `"`)
+	m := re.FindStringSubmatch(content)
+	switch {
+	case m == nil, m[1] == "_", m[1] == ".":
+		return ""
+	case m[1] != "":
+		return m[1]
+	}
+	return mw
+}
+
 // reFiberImport matches the import of the package of Fiber itself, at any major version.
 var reFiberImport = regexp.MustCompile(`"github\.com/gofiber/fiber/v\d+"`)
 

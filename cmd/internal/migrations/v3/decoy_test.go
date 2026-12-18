@@ -68,3 +68,98 @@ func Test_Migrations_LeaveOtherCode(t *testing.T) {
 		})
 	}
 }
+
+// decoyConfigsSource uses packages of the app named like middlewares of Fiber, with configs of
+// the same fields: no migration of a middleware's config may change them.
+const decoyConfigsSource = `package use
+
+import (
+	"time"
+
+	"example.com/app/cache"
+	"example.com/app/csrf"
+	"example.com/app/encryptcookie"
+	"example.com/app/envvar"
+	"example.com/app/keyauth"
+	"example.com/app/limiter"
+	"example.com/app/logger"
+	"example.com/app/session"
+	"example.com/app/timeout"
+)
+
+func Run() {
+	_ = cache.New(cache.Config{
+		Expiration:   2 * time.Hour,
+		CacheControl: true,
+		Store:        nil,
+		Key:          nil,
+	})
+	_ = csrf.New(csrf.Config{
+		KeyLookup:  "cookie:session_id",
+		Expiration: 2 * time.Hour,
+		SessionKey: "x",
+		ContextKey: "requestid",
+	})
+	_ = envvar.New(envvar.Config{
+		ExportVars:  map[string]string{"john": "doe"},
+		ExcludeVars: map[string]string{"john": "doe"},
+	})
+	_ = keyauth.New(keyauth.Config{
+		KeyLookup:  "cookie:session_id",
+		AuthScheme: "x",
+	})
+	_ = limiter.New(limiter.Config{
+		Duration: 2 * time.Hour,
+		Store:    nil,
+		Key:      nil,
+	})
+	_ = logger.New(logger.Config{
+		Format: "${status} ${header:X-Id}\n",
+	})
+	store := session.New(session.Config{
+		Expiration: 2 * time.Hour,
+		KeyLookup:  "cookie:session_id",
+	})
+	_ = store
+	_ = encryptcookie.New(encryptcookie.Config{
+		Key:    "secret",
+		Except: []string{"x"},
+	})
+	_ = timeout.New(nil, time.Second)
+}
+`
+
+// Test_Migrations_LeaveOtherConfigs runs the migrations of the configs of middlewares on a
+// file that uses packages of the app of the same names.
+func Test_Migrations_LeaveOtherConfigs(t *testing.T) {
+	t.Parallel()
+
+	for name, migrate := range map[string]func(*cobra.Command, string, *semver.Version, *semver.Version) error{
+		"CacheConfig":         v3.MigrateCacheConfig,
+		"CSRFConfig":          v3.MigrateCSRFConfig,
+		"EnvVarConfig":        v3.MigrateEnvVarConfig,
+		"KeyAuthConfig":       v3.MigrateKeyAuthConfig,
+		"LimiterConfig":       v3.MigrateLimiterConfig,
+		"LoggerTags":          v3.MigrateLoggerTags,
+		"LoggerConfig":        v3.MigrateLoggerConfig,
+		"SessionConfig":       v3.MigrateSessionConfig,
+		"SessionExtractor":    v3.MigrateSessionExtractor,
+		"SessionStore":        v3.MigrateSessionStore,
+		"EncryptcookieConfig": v3.MigrateEncryptcookieConfig,
+		"TimeoutConfig":       v3.MigrateTimeoutConfig,
+		"MiddlewareLocals":    v3.MigrateMiddlewareLocals,
+		"DefaultNotes":        v3.MigrateDefaultNotes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			file := writeTempFile(t, dir, decoyConfigsSource)
+
+			var buf bytes.Buffer
+			require.NoError(t, migrate(newCmd(&buf), dir, nil, nil))
+			assert.Equal(t, decoyConfigsSource, readFile(t, file))
+			assert.Empty(t, buf.String())
+		})
+	}
+}

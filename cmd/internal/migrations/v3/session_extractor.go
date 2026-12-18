@@ -12,8 +12,12 @@ import (
 )
 
 func MigrateSessionExtractor(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	reConfig := regexp.MustCompile(`session\.Config{`)
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+		name := middlewareImportName(content, "session")
+		if name == "" {
+			return content
+		}
+		reConfig := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\.Config{`)
 		updated := IterateConfigBlocks(content, reConfig, func(cfg string) string {
 			return replaceKeyLookup(cfg, func(indent, val, comma, comment, newline string) string {
 				parts := strings.Split(val, ",")
