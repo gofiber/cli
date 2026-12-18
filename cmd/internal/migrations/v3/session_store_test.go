@@ -58,8 +58,8 @@ func main() {
 }
 
 // The Store of v3 takes a context in Delete and Reset, and the Session of v3 calls SetExpiry
-// SetIdleTimeout. A handler passes its Ctx, which is a context in v3; other code passes
-// context.Background().
+// SetIdleTimeout. A handler passes the context of its request, which carries the deadline a
+// timeout middleware set; other code passes context.Background().
 func Test_MigrateSessionStore_ContextArgs(t *testing.T) {
 	t.Parallel()
 
@@ -98,7 +98,7 @@ func resetAll(s *session.Store) error {
 	content := readFile(t, file)
 	assert.Contains(t, content, "var store = session.NewStore()")
 	assert.Contains(t, content, "\t\tsess.SetIdleTimeout(time.Hour)\n")
-	assert.Contains(t, content, "\t\treturn store.Delete(c, c.Query(\"id\"))\n")
+	assert.Contains(t, content, "\t\treturn store.Delete(c.Context(), c.Query(\"id\"))\n")
 	assert.Contains(t, content, "\treturn s.Reset(context.Background())\n")
 	assert.Contains(t, content, "\t\"context\"\n")
 	assert.Contains(t, buf.String(), "Migrating session store")

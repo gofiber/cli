@@ -38,8 +38,8 @@ func MigrateSessionStore(cmd *cobra.Command, cwd string, _, _ *semver.Version) e
 	return nil
 }
 
-// migrateSessionCalls passes a context to store.Delete(id) and store.Reset(): the Ctx of the
-// handler the call is in, which is a context in v3, or context.Background() outside of one.
+// migrateSessionCalls passes a context to store.Delete(id) and store.Reset(): the context of
+// the request of the handler the call is in, or context.Background() outside of one.
 // sess.SetExpiry(d) is sess.SetIdleTimeout(d).
 func migrateSessionCalls(content string) string {
 	if !strings.Contains(content, ".Delete(") && !strings.Contains(content, ".Reset(") && !strings.Contains(content, ".SetExpiry(") {
@@ -79,6 +79,10 @@ func migrateSessionCalls(content string) string {
 			if ctx == "" {
 				ctx = "context.Background()"
 				needContext = true
+			} else {
+				// the Ctx is a context that never ends: the one of the request carries the
+				// deadline of a timeout middleware
+				ctx += ".Context()"
 			}
 			if len(call.Args) == 0 {
 				src.insertAt(call.Rparen, ctx)
