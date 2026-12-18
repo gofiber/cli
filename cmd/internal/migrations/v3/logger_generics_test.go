@@ -115,3 +115,32 @@ func main() {
 	assert.NotContains(t, content, "ConfigurableLogger[")
 	assert.NotContains(t, buf.String(), "Migrating logger generics")
 }
+
+// v3 has no ControlLogger: the interface that holds SetLevel and SetOutput is the
+// ConfigurableLogger of the logger's type.
+func Test_MigrateLoggerGenerics_ControlLogger(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"io"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+func main() {
+	var cl log.ControlLogger = log.DefaultLogger()
+	cl.SetOutput(io.Discard)
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\tvar cl log.ConfigurableLogger[any] = log.DefaultLogger[any]()\n")
+	assert.Contains(t, buf.String(), "Migrating logger generics")
+}
