@@ -2,7 +2,8 @@ package v3
 
 import (
 	"fmt"
-	"regexp"
+	"go/ast"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -11,78 +12,25 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+var healthcheckPath = middlewarePath("healthcheck")
+
+// healthcheckUseNote is put above a Use of the healthcheck whose config is not a literal the
+// migration can split: in v3 a healthcheck answers every request that reaches it.
+const healthcheckUseNote = "// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, " +
+	"healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use"
+
+// healthcheckConfigNote is put above a v2 config of the healthcheck that is not used where the
+// migration can split it: it keeps the liveness probe only.
+const healthcheckConfigNote = "// TODO: v3 serves one probe per route: this config keeps the liveness probe; " +
+	"give the readiness probe a config of its own and register each with app.Get(path, healthcheck.New(cfg))"
+
+// MigrateHealthcheckConfig turns the healthcheck of v2, which one Use mounted for both of
+// its probes, into the routes of v3: a Get for the liveness and one for the readiness
+// probe, each with a config whose Probe is that probe and whose path is the endpoint of
+// v2, below the prefix of the Use. A config that is not a literal is left with a note, and
+// a literal used elsewhere keeps its liveness probe, with a note.
 func MigrateHealthcheckConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		// Replace app.Use(healthcheck.New(...)) with app.Get registrations
-		reUse := regexp.MustCompile(`(?m)^(\s*)(\w+)\.Use\(\s*healthcheck\.New\((?s:(.*))\)\s*\)`)
-		content = reUse.ReplaceAllStringFunc(content, func(s string) string {
-			sub := reUse.FindStringSubmatch(s)
-			indent := sub[1]
-			appVar := sub[2]
-			args := strings.TrimSpace(sub[3])
-
-			lEndpoint := "healthcheck.LivenessEndpoint"
-			rEndpoint := "healthcheck.ReadinessEndpoint"
-			lCfg := args
-			rCfg := args
-
-			if strings.HasPrefix(args, "healthcheck.Config") {
-				reBody := regexp.MustCompile(`healthcheck\.Config\{(?s:(.*))\}`)
-				bodyMatch := reBody.FindStringSubmatch(args)
-				body := ""
-				if len(bodyMatch) > 1 {
-					body = bodyMatch[1]
-				}
-
-				reLE := regexp.MustCompile(`(?m)\s*LivenessEndpoint:\s*([^,\n}]+),?\s*(//[^\n]*)?\n?`)
-				if m := reLE.FindStringSubmatch(body); len(m) > 1 {
-					lEndpoint = strings.TrimSpace(m[1])
-				}
-				body = reLE.ReplaceAllString(body, "")
-
-				reRE := regexp.MustCompile(`(?m)\s*ReadinessEndpoint:\s*([^,\n}]+),?\s*(//[^\n]*)?\n?`)
-				if m := reRE.FindStringSubmatch(body); len(m) > 1 {
-					rEndpoint = strings.TrimSpace(m[1])
-				}
-				body = reRE.ReplaceAllString(body, "")
-
-				// Liveness config
-				bodyL := removeConfigField(body, "ReadinessProbe")
-				bodyL = strings.ReplaceAll(bodyL, "LivenessProbe:", "Probe:")
-				bodyL = strings.TrimSpace(bodyL)
-				bodyL = strings.TrimSuffix(bodyL, ",")
-				lCfg = strings.TrimSpace("healthcheck.Config{" + bodyL + "}")
-
-				// Readiness config
-				bodyR := removeConfigField(body, "LivenessProbe")
-				bodyR = strings.ReplaceAll(bodyR, "ReadinessProbe:", "Probe:")
-				bodyR = strings.TrimSpace(bodyR)
-				bodyR = strings.TrimSuffix(bodyR, ",")
-				rCfg = strings.TrimSpace("healthcheck.Config{" + bodyR + "}")
-			}
-
-			makeCall := func(cfg string) string {
-				cfg = strings.TrimSpace(cfg)
-				cfg = strings.TrimSuffix(cfg, ",")
-				cfg = strings.TrimSpace(cfg)
-				if cfg == "" || cfg == "healthcheck.Config{}" {
-					return "healthcheck.New()"
-				}
-				return fmt.Sprintf("healthcheck.New(%s)", cfg)
-			}
-
-			lLine := fmt.Sprintf("%s%s.Get(%s, %s)", indent, appVar, lEndpoint, makeCall(lCfg))
-			rLine := fmt.Sprintf("%s%s.Get(%s, %s)", indent, appVar, rEndpoint, makeCall(rCfg))
-			return lLine + "\n" + rLine
-		})
-
-		// Adapt remaining config structures outside of app.Use replacements
-		content = strings.ReplaceAll(content, "LivenessProbe:", "Probe:")
-		content = removeConfigField(content, "ReadinessProbe")
-		content = removeConfigField(content, "LivenessEndpoint")
-		content = removeConfigField(content, "ReadinessEndpoint")
-		return content
-	})
+	changed, err := internal.ChangeFileContent(cwd, migrateHealthcheckContent)
 	if err != nil {
 		return fmt.Errorf("failed to migrate healthcheck configs: %w", err)
 	}
@@ -92,4 +40,183 @@ func MigrateHealthcheckConfig(cmd *cobra.Command, cwd string, _, _ *semver.Versi
 
 	cmd.Println("Migrating healthcheck middleware configs")
 	return nil
+}
+
+func migrateHealthcheckContent(content string) string {
+	if !strings.Contains(content, "healthcheck") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	hc := src.importName(healthcheckPath)
+	if hc == "" {
+		return content
+	}
+
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		stmt, ok := n.(*ast.ExprStmt)
+		if !ok {
+			return true
+		}
+		use, ok := stmt.X.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := use.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Use" || len(use.Args) == 0 || len(use.Args) > 2 {
+			return true
+		}
+		newCall, ok := use.Args[len(use.Args)-1].(*ast.CallExpr)
+		if !ok || !isPkgSelector(newCall.Fun, hc, funcNew) {
+			return true
+		}
+		prefix := ""
+		if len(use.Args) == 2 {
+			prefix = src.text(use.Args[0])
+		}
+
+		var lit *ast.CompositeLit
+		switch len(newCall.Args) {
+		case 0:
+		case 1:
+			if l, ok := newCall.Args[0].(*ast.CompositeLit); ok && isPkgSelector(l.Type, hc, "Config") {
+				lit = l
+				break
+			}
+			fallthrough
+		default:
+			src.noteAbove(stmt, healthcheckUseNote)
+			return false
+		}
+
+		recv := src.text(sel.X)
+		indent := src.lineIndent(stmt)
+		live := healthcheckRoute{endpoint: hc + ".LivenessEndpoint"}
+		ready := healthcheckRoute{endpoint: hc + ".ReadinessEndpoint"}
+		if lit != nil {
+			for _, e := range lit.Elts {
+				kv, ok := e.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key, _ := kv.Key.(*ast.Ident) //nolint:errcheck // a key that is no identifier is kept as written
+				value := src.text(kv.Value)
+				switch {
+				case key != nil && key.Name == "LivenessEndpoint":
+					live.endpoint = value
+				case key != nil && key.Name == "ReadinessEndpoint":
+					ready.endpoint = value
+				case key != nil && key.Name == "LivenessProbe":
+					live.fields = append(live.fields, "Probe: "+value)
+				case key != nil && key.Name == "ReadinessProbe":
+					ready.fields = append(ready.fields, "Probe: "+value)
+				default:
+					live.fields = append(live.fields, src.text(kv))
+					ready.fields = append(ready.fields, src.text(kv))
+				}
+			}
+		}
+		src.replace(stmt, live.text(recv, prefix, hc, indent)+"\n"+indent+ready.text(recv, prefix, hc, indent))
+		return false
+	})
+
+	return migrateHealthcheckConfigs(src.apply())
+}
+
+// migrateHealthcheckConfigs turns a v2 config of the healthcheck that no Use above took
+// apart into a config of its liveness probe, with a note: the readiness probe and the
+// endpoints have no place in it.
+func migrateHealthcheckConfigs(content string) string {
+	// The probe is renamed first, so that a literal written on one line, which is
+	// written anew when its other fields are removed, keeps the new name.
+	content = editHealthcheckConfigs(content, func(src *sourceEdits, lit *ast.CompositeLit) {
+		for _, e := range lit.Elts {
+			if kv, ok := e.(*ast.KeyValueExpr); ok {
+				if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "LivenessProbe" {
+					src.replace(key, "Probe")
+				}
+			}
+		}
+	})
+	return editHealthcheckConfigs(content, func(src *sourceEdits, lit *ast.CompositeLit) {
+		v2 := false
+		src.dropElements(lit, func(i int) (bool, string) {
+			if kv, ok := lit.Elts[i].(*ast.KeyValueExpr); ok {
+				if key, ok := kv.Key.(*ast.Ident); ok {
+					switch key.Name {
+					case "ReadinessProbe", "LivenessEndpoint", "ReadinessEndpoint":
+						v2 = true
+						return true, ""
+					}
+				}
+			}
+			return false, ""
+		})
+		if v2 {
+			src.noteAbove(lit, healthcheckConfigNote)
+		}
+	})
+}
+
+// editHealthcheckConfigs calls edit for every config literal of the healthcheck in content.
+func editHealthcheckConfigs(content string, edit func(src *sourceEdits, lit *ast.CompositeLit)) string {
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	hc := src.importName(healthcheckPath)
+	if hc == "" {
+		return content
+	}
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.CompositeLit); ok && isPkgSelector(lit.Type, hc, "Config") {
+			edit(src, lit)
+		}
+		return true
+	})
+	return src.apply()
+}
+
+// healthcheckRoute is the route of one probe of a v2 healthcheck.
+type healthcheckRoute struct {
+	endpoint string
+	fields   []string
+}
+
+// text returns the Get that registers the probe on recv.
+func (r healthcheckRoute) text(recv, prefix, hc, indent string) string {
+	path := r.endpoint
+	if prefix != "" {
+		path = joinPath(prefix, r.endpoint)
+	}
+	call := hc + ".New()"
+	if len(r.fields) > 0 {
+		multiline := false
+		for _, f := range r.fields {
+			multiline = multiline || strings.Contains(f, "\n")
+		}
+		if multiline {
+			var b strings.Builder
+			for _, f := range r.fields {
+				b.WriteString(indent + "\t" + f + ",\n") //nolint:errcheck // strings.Builder.WriteString never fails
+			}
+			call = hc + ".New(" + hc + ".Config{\n" + b.String() + indent + "})"
+		} else {
+			call = hc + ".New(" + hc + ".Config{" + strings.Join(r.fields, ", ") + "})"
+		}
+	}
+	return fmt.Sprintf("%s.Get(%s, %s)", recv, path, call)
+}
+
+// joinPath joins the prefix of a Use and an endpoint below it: two string literals into
+// one, anything else with a +.
+func joinPath(prefix, endpoint string) string {
+	p, err1 := strconv.Unquote(prefix)
+	e, err2 := strconv.Unquote(endpoint)
+	if err1 == nil && err2 == nil {
+		return strconv.Quote(strings.TrimSuffix(p, "/") + e)
+	}
+	return prefix + "+" + endpoint
 }
