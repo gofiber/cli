@@ -344,3 +344,82 @@ func main() {
 	// User's import should remain unchanged
 	assert.Contains(t, content, `"myproject/internal/web/static"`)
 }
+
+// The migration changes the configs of the filesystem middleware only: a struct of the app
+// with a field named Index or Root is no config of it.
+func Test_MigrateFilesystemMiddleware_OtherStructs(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	source := `package search
+
+type Query struct {
+	Index string
+	Root  string
+}
+
+var q = Query{
+	Index: "logs",
+	Root:  "/data",
+}
+`
+	file := writeTempFile(t, dir, source)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateFilesystemMiddleware(newCmd(&buf), dir, nil, nil))
+	assert.Equal(t, source, readFile(t, file))
+	assert.Empty(t, buf.String())
+}
+
+// The PathPrefix of v2, the directory inside Root, is the root that static.New takes with an
+// FS. filesystem.SendFile is the SendFile of the Ctx with an FS.
+func Test_MigrateFilesystemMiddleware_PathPrefixAndSendFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"embed"
+	"net/http"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v2/middleware/filesystem"
+)
+
+//go:embed static
+var embedDirStatic embed.FS
+
+var custom http.FileSystem
+
+func register(app *fiber.App) {
+	app.Use("/static", filesystem.New(filesystem.Config{
+		Root:       http.FS(embedDirStatic),
+		PathPrefix: "static",
+		Browse:     true,
+	}))
+	app.Use("/custom", filesystem.New(filesystem.Config{
+		Root: custom,
+	}))
+	app.Get("/file", func(c fiber.Ctx) error {
+		return filesystem.SendFile(c, http.Dir("./assets"), "index.html")
+	})
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateFilesystemMiddleware(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `	app.Use("/static", static.New("static", static.Config{
+		FS:     embedDirStatic,
+		Browse: true,
+	}))`)
+	assert.Contains(t, content, `	app.Use("/custom", static.New("", static.Config{
+		// TODO: v3 serves an fs.FS: migrate this http.FileSystem by hand
+		Root: custom,
+	}))`)
+	assert.Contains(t, content, `		return c.SendFile("index.html", fiber.SendFile{FS: os.DirFS("./assets")})`)
+	assert.NotContains(t, content, "filesystem")
+	assert.Contains(t, buf.String(), "Migrating filesystem middleware")
+}
