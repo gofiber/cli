@@ -838,3 +838,36 @@ func backgroundTask(sessionID string) {
 	assert.Contains(t, result, "defer sess.Release() // Important: Manual cleanup required", "Should add Release() for store.GetByID() with aliased import")
 	assert.Equal(t, 2, strings.Count(result, "defer "), "Should add exactly 2 defer Release() calls")
 }
+
+// A store that the file makes at the level of its package gives sessions to release too.
+func Test_MigrateSessionRelease_PackageStore(t *testing.T) {
+	t.Parallel()
+
+	dir := setupTestModule(t)
+	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
+
+	content := `package main
+
+import (
+    "github.com/gofiber/fiber/v3"
+    "github.com/gofiber/fiber/v3/middleware/session"
+)
+
+var store = session.NewStore()
+
+func handler(c fiber.Ctx) error {
+    sess, err := store.Get(c)
+    if err != nil {
+        return err
+    }
+    return sess.Save()
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(content), 0o600))
+
+	require.NoError(t, MigrateSessionRelease(&cobra.Command{}, dir, nil, nil))
+
+	data, err := os.ReadFile(filepath.Join(dir, "main.go")) // #nosec G304
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "defer sess.Release() // Important: Manual cleanup required")
+}
