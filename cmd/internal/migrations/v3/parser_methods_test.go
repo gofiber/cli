@@ -109,3 +109,38 @@ func handler(c ctx) {
 	assert.Contains(t, content, "c.QueryParser(&v)")
 	assert.NotContains(t, buf.String(), "Migrating parser methods")
 }
+
+// AllParams of v2 returned the params of the route in a map, which v3 has no method for: the
+// map is built from the names of the params of the route.
+func Test_MigrateParserMethods_AllParamsMap(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func handler(c fiber.Ctx) error {
+	all := c.AllParams()
+	return c.JSON(all)
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateParserMethods(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `	all := func() map[string]string {
+		params := make(map[string]string, len(c.Route().Params))
+		for _, name := range c.Route().Params {
+			params[name] = c.Params(name)
+		}
+		return params
+	}()
+	return c.JSON(all)`)
+	assert.Contains(t, buf.String(), "Migrating parser methods")
+
+	require.NoError(t, v3.MigrateParserMethods(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
