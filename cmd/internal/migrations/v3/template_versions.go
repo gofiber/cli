@@ -10,6 +10,7 @@ import (
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
+	modsemver "golang.org/x/mod/semver"
 
 	"github.com/gofiber/cli/cmd/internal"
 )
@@ -134,7 +135,7 @@ func compileTemplateGoModPatterns() map[string]templateGoModPatterns {
 	for pkg := range templateTargets {
 		rePath := fmt.Sprintf(`github\.com/gofiber/template/%s(?:/v\d+)?`, regexp.QuoteMeta(pkg))
 		patterns[pkg] = templateGoModPatterns{
-			require: regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*(?:require\s+)?)%s\s+%s`, rePath, goModVersionPattern)),
+			require: regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*(?:require\s+)?)(%s)\s+(%s)`, rePath, goModVersionPattern)),
 			replace: regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*replace\s+)%s(\s+%s)?(\s+=>\s+)`, rePath, goModVersionPattern)),
 		}
 	}
@@ -142,7 +143,17 @@ func compileTemplateGoModPatterns() map[string]templateGoModPatterns {
 }
 
 func updateTemplateGoModModule(content, newPath, version string, patterns templateGoModPatterns) string {
-	content = patterns.require.ReplaceAllString(content, fmt.Sprintf(`${1}%s %s`, newPath, version))
+	content = patterns.require.ReplaceAllStringFunc(content, func(s string) string {
+		sub := patterns.require.FindStringSubmatch(s)
+		if len(sub) != 4 {
+			return s
+		}
+		// a release of the new major that is newer than the minimum stays
+		if sub[2] == newPath && modsemver.Compare(sub[3], version) >= 0 {
+			return s
+		}
+		return sub[1] + newPath + " " + version
+	})
 	content = patterns.replace.ReplaceAllStringFunc(content, func(s string) string {
 		sub := patterns.replace.FindStringSubmatch(s)
 		if len(sub) != 4 {

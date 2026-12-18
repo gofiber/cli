@@ -117,3 +117,36 @@ require github.com/gofiber/template/html/v3 v3.0.0`
 	assert.Equal(t, firstMod, secondMod)
 	assert.Empty(t, buf.String())
 }
+
+// A requirement of the major of v3 at a newer release than the minimum stays where it is.
+func Test_MigrateTemplateVersions_NoDowngrade(t *testing.T) {
+	dir := t.TempDir()
+
+	writeTempFile(t, dir, `package main
+import (
+    "github.com/gofiber/template/django/v3"
+    "github.com/gofiber/template/html/v3"
+)
+
+var _, _ = html.New, django.New
+`)
+
+	modContent := `module example
+
+go 1.22
+
+require (
+    github.com/gofiber/template/django/v3 v3.1.0
+    github.com/gofiber/template/html/v3 v3.1.2
+)
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modContent), 0o600))
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateTemplateVersions(cmd, dir, nil, nil))
+
+	mod := readFile(t, filepath.Join(dir, "go.mod"))
+	assert.Contains(t, mod, "    github.com/gofiber/template/html/v3 v3.1.2\n")
+	assert.Contains(t, mod, "    github.com/gofiber/template/django/v4 v4.0.0\n")
+}
