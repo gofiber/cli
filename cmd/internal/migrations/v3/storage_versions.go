@@ -60,7 +60,9 @@ var storageMinimumVersions = map[string]string{
 // storageContextVersions are the first releases of the storage modules whose Storage has the
 // methods with a context that the Storage of Fiber v3 asks for, keyed by the path of the
 // module after github.com/gofiber/storage/. An older release does not compile as a Storage
-// of v3.
+// of v3. A release whose tests need a release of the test helpers of the storage repository
+// that does not exist is skipped, because go mod tidy cannot resolve it: redis/v3 v3.3.0 and
+// v3.4.0, rueidis v1.3.0 and v1.3.1, valkey v0.2.0, and mysql/v2 from v2.3.0.
 //
 //nolint:goconst // each module's first release with a context is its own
 var storageContextVersions = map[string]string{
@@ -79,7 +81,7 @@ var storageContextVersions = map[string]string{
 	"mysql/v2":     "v2.2.0",
 	"pebble/v2":    "v2.1.0",
 	"postgres/v3":  "v3.3.0",
-	"redis/v3":     "v3.3.0",
+	"redis/v3":     "v3.4.1",
 	"ristretto/v2": "v2.1.0",
 	"s3/v2":        "v2.4.0",
 	"sqlite3/v2":   "v2.2.0",
@@ -93,10 +95,10 @@ var storageContextVersions = map[string]string{
 	"mockstorage":  "v1.1.0",
 	"nats":         "v1.3.0",
 	"neo4j":        "v0.3.0",
-	"rueidis":      "v1.3.0",
+	"rueidis":      "v1.3.2",
 	"scylladb":     "v0.2.0",
 	"surrealdb":    "v0.2.0",
-	"valkey":       "v0.2.0",
+	"valkey":       "v0.2.1",
 }
 
 const storagePrefix = "github.com/gofiber/storage/"

@@ -280,7 +280,7 @@ require (
 	github.com/gofiber/storage/mongodb/v3 v3.0.1
 	github.com/gofiber/storage/mysql/v2 v2.2.0 // indirect
 	github.com/gofiber/storage/postgres/v3 v3.5.0
-	github.com/gofiber/storage/redis/v3 v3.3.0
+	github.com/gofiber/storage/redis/v3 v3.4.1
 )
 
 replace github.com/gofiber/storage/minio => ../minio
@@ -314,7 +314,7 @@ go 1.25
 
 require (
 	github.com/gofiber/storage/redis v1.3.4
-	github.com/gofiber/storage/redis/v3 v3.4.0
+	github.com/gofiber/storage/redis/v3 v3.5.0
 )
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600))
