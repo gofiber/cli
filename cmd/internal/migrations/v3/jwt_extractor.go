@@ -162,8 +162,17 @@ func migrateJWTConfig(src *sourceEdits, lit *ast.CompositeLit, name string) bool
 	if i, ok := fields["ErrorHandler"]; ok {
 		src.noteAbove(lit.Elts[i], fmt.Sprintf("// TODO: v3 passes extractors.ErrNotFound to the ErrorHandler when the request has no token, where v2 passed %s.ErrJWTMissingOrMalformed", name))
 	}
-	lookupIdx, hasLookup := fields["TokenLookup"]
-	schemeIdx, hasScheme := fields["AuthScheme"]
+	return migrateLookupFields(src, lit, "TokenLookup", "AuthScheme")
+}
+
+// migrateLookupFields replaces the lookup and the scheme fields of a config of v2, such as
+// the TokenLookup and the AuthScheme of jwt or the KeyLookup and the AuthScheme of keyauth,
+// by the Extractor that reads the same token, or by a note where the migration cannot tell
+// what they read. It reports whether it wrote an Extractor.
+func migrateLookupFields(src *sourceEdits, lit *ast.CompositeLit, lookupField, schemeField string) bool {
+	fields := configFields(lit)
+	lookupIdx, hasLookup := fields[lookupField]
+	schemeIdx, hasScheme := fields[schemeField]
 	if !hasLookup && !hasScheme {
 		return false
 	}
@@ -175,7 +184,7 @@ func migrateJWTConfig(src *sourceEdits, lit *ast.CompositeLit, name string) bool
 	if hasScheme {
 		scheme = fieldValue(lit, schemeIdx)
 	}
-	extractor, note := jwtExtractor(src, lookup, scheme)
+	extractor, note := lookupExtractor(src, lookupField, lookup, scheme)
 
 	host := schemeIdx
 	if hasLookup {
@@ -195,11 +204,12 @@ func migrateJWTConfig(src *sourceEdits, lit *ast.CompositeLit, name string) bool
 	return extractor != ""
 }
 
-// jwtExtractor returns the Extractor that reads what the TokenLookup and the AuthScheme of
-// v2 read, either of which may be nil, or a note when it cannot tell. v2 cut the AuthScheme
-// from a header, and took Bearer for the scheme only when the config set neither a scheme
-// nor a TokenLookup; so a TokenLookup without a scheme read the whole header.
-func jwtExtractor(src *sourceEdits, lookup, scheme ast.Expr) (extractor, note string) {
+// lookupExtractor returns the Extractor that reads what a lookup and a scheme of v2 read,
+// either of which may be nil, or a note when it cannot tell. v2 cut the AuthScheme from a
+// header, and took Bearer for the scheme only when the config set neither a scheme nor a
+// lookup; so a lookup without a scheme read the whole header.
+func lookupExtractor(src *sourceEdits, lookupField string, lookup, scheme ast.Expr) (extractor, note string) {
+	todoLookup := "// TODO: migrate " + lookupField + ": "
 	lookupText := ""
 	if lookup != nil {
 		v, ok := stringValue(lookup)

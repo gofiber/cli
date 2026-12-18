@@ -93,3 +93,51 @@ var _ = keyauth.New(keyauth.Config{
 	assert.Contains(t, content, "ContextKey: authKey,")
 	assert.Contains(t, buf.String(), "Migrating keyauth middleware configs")
 }
+
+// The lookup of v2 cut the AuthScheme from the header only when the config set one, or set
+// no KeyLookup, where the scheme was Bearer; v3 reads a Bearer key unless told otherwise. A
+// config with a function literal in it is found too.
+func Test_MigrateKeyAuthConfig_Semantics(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/keyauth"
+)
+
+var raw = keyauth.New(keyauth.Config{
+	KeyLookup: "header:Authorization",
+	Validator: func(c fiber.Ctx, key string) (bool, error) {
+		if key == "secret" {
+			return true, nil
+		}
+		return false, keyauth.ErrMissingOrMalformedAPIKey
+	},
+})
+
+var scheme = keyauth.New(keyauth.Config{AuthScheme: "Token"})
+
+var custom = keyauth.New(keyauth.Config{
+	KeyLookup:  "header:X-API-Key",
+	AuthScheme: "Bearer",
+})
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateKeyAuthConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "var raw = keyauth.New(keyauth.Config{\n\tExtractor: extractors.FromAuthHeader(\"\"),\n\tValidator: func(c fiber.Ctx, key string) (bool, error) {\n")
+	assert.Contains(t, content, `var scheme = keyauth.New(keyauth.Config{Extractor: extractors.FromAuthHeader("Token")})`)
+	assert.Contains(t, content, `var custom = keyauth.New(keyauth.Config{
+	// TODO: migrate KeyLookup: "header:X-API-Key" with AuthScheme "Bearer": v2 cut the scheme from the header, which extractors.FromHeader does not
+})`)
+	assert.Contains(t, buf.String(), "Migrating keyauth middleware configs")
+
+	require.NoError(t, v3.MigrateKeyAuthConfig(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
