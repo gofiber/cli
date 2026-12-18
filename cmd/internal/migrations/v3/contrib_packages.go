@@ -42,7 +42,9 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 			rest = internal.NormalizeContribModule(rest)
 			return sub[1] + contribV3Prefix + rest
 		})
-		return migrateLegacyJWTImport(content)
+		content = migrateLegacyJWTImport(content)
+		content = migrateLegacyModuleImports(content)
+		return migrateFilterFields(content)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate contrib imports: %w", err)
@@ -74,7 +76,8 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 		content := string(b)
 		matches := contribModRe.FindAllString(content, -1)
 		legacyJWT := legacyJWTModules(content)
-		if len(matches) == 0 && len(legacyJWT) == 0 {
+		legacyMods := legacyModuleRequirements(content)
+		if len(matches) == 0 && len(legacyJWT) == 0 && len(legacyMods) == 0 {
 			return nil
 		}
 
@@ -97,12 +100,22 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 
 		// the standalone jwt module of the v2 era moved to contrib
 		for _, legacy := range legacyJWT {
-			version, err := contribV3Version("jwt")
+			version, err := contribV3Version(contribJWT)
 			if err != nil {
 				return fmt.Errorf("fetch contrib jwt version: %w", err)
 			}
 
-			updated = updateLegacyJWTRequirement(updated, legacy, version)
+			updated = moveRequirement(updated, legacy, contribV3Prefix+contribJWT, version)
+		}
+
+		// the standalone websocket module of the v2 era moved to contrib
+		for _, legacy := range legacyMods {
+			version, err := contribV3Version(legacy.contrib)
+			if err != nil {
+				return fmt.Errorf("fetch contrib %s version: %w", legacy.contrib, err)
+			}
+
+			updated = moveRequirement(updated, legacy.path, legacy.target, version)
 		}
 
 		if updated == content {

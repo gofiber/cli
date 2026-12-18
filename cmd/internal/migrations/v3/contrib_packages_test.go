@@ -543,3 +543,145 @@ var _ = zap.NewNop
 	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
 }
+
+// The standalone modules of the v2 era moved in v3: websocket into contrib, the others into the
+// middlewares of Fiber. Their configs said Filter where v3 says Next; the Filter of websocket
+// upgraded the request when it returned true, where Next skips the middleware.
+func Test_MigrateContribPackages_LegacyModules(t *testing.T) {
+	dir := t.TempDir()
+
+	restore := v3.SetContribV3VersionFetcher(func(module string) (string, error) {
+		if module != "websocket" {
+			return "", fmt.Errorf("unexpected module %s", module)
+		}
+		return "v1.3.4", nil
+	})
+	t.Cleanup(restore)
+
+	ws := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/websocket/v2"
+)
+
+func allow(c fiber.Ctx) bool { return true }
+
+func routes(app *fiber.App) {
+	app.Get("/a", websocket.New(func(c *websocket.Conn) {}, websocket.Config{
+		Filter: func(c fiber.Ctx) bool {
+			if c.Get("X-Skip") != "" {
+				return false
+			}
+			return websocket.IsWebSocketUpgrade(c)
+		},
+	}))
+	app.Get("/b", websocket.New(func(c *websocket.Conn) {}, websocket.Config{Filter: allow}))
+	app.Get("/c", websocket.New(func(c *websocket.Conn) {}, websocket.Config{Filter: nil}))
+}
+`)
+	mw := filepath.Join(dir, "mw.go")
+	require.NoError(t, os.WriteFile(mw, []byte(`package main
+
+import (
+	"github.com/gofiber/adaptor/v2"
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/helmet/v2"
+	"github.com/gofiber/keyauth/v2"
+	"github.com/gofiber/redirect/v2"
+	"github.com/gofiber/rewrite/v2"
+)
+
+func skip(c fiber.Ctx) bool { return false }
+
+func middlewares(app *fiber.App) {
+	app.Use(helmet.New(helmet.Config{Filter: skip}))
+	app.Use(keyauth.New(keyauth.Config{Filter: skip}))
+	app.Use(redirect.New(redirect.Config{Filter: skip, Rules: map[string]string{"/old": "/new"}}))
+	app.Use(rewrite.New(rewrite.Config{Filter: skip, Rules: map[string]string{"/old": "/new"}}))
+	_ = adaptor.HTTPHandlerFunc
+}
+`), 0o600))
+
+	modContent := `module example
+
+go 1.25
+
+require (
+	github.com/gofiber/adaptor/v2 v2.2.1
+	github.com/gofiber/fiber/v3 v3.8.0
+	github.com/gofiber/websocket/v2 v2.2.1
+)
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modContent), 0o600))
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+
+	content := readFile(t, ws)
+	assert.Contains(t, content, "\t\"github.com/gofiber/contrib/v3/websocket\"\n")
+	assert.NotContains(t, content, "Filter")
+	assert.Contains(t, content, `		Next: func(c fiber.Ctx) bool {
+			if c.Get("X-Skip") != "" {
+				return true
+			}
+			return !websocket.IsWebSocketUpgrade(c)
+		},`)
+	assert.Contains(t, content, "websocket.Config{Next: func(c fiber.Ctx) bool { return !allow(c) }}")
+	assert.Contains(t, content, "websocket.Config{Next: nil}")
+
+	content = readFile(t, mw)
+	for _, name := range []string{"adaptor", "helmet", "keyauth", "redirect", "rewrite"} {
+		assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3/middleware/"+name+"\"\n")
+	}
+	assert.NotContains(t, content, "Filter")
+	assert.Contains(t, content, "helmet.Config{Next: skip}")
+	assert.Contains(t, content, "keyauth.Config{Next: skip}")
+	assert.Contains(t, content, "redirect.Config{Next: skip, Rules")
+	assert.Contains(t, content, "rewrite.Config{Next: skip, Rules")
+
+	mod := readFile(t, filepath.Join(dir, "go.mod"))
+	assert.Contains(t, mod, "\tgithub.com/gofiber/contrib/v3/websocket v1.3.4\n")
+	assert.NotContains(t, mod, "github.com/gofiber/websocket/v2")
+	assert.Contains(t, buf.String(), "Migrating contrib packages")
+
+	// a second run leaves the files as they are
+	firstWS, firstMod := readFile(t, ws), mod
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+	assert.Equal(t, firstWS, readFile(t, ws))
+	assert.Equal(t, firstMod, readFile(t, filepath.Join(dir, "go.mod")))
+}
+
+// The websocket module of contrib of the v2 era had the Filter of the standalone module too.
+func Test_MigrateContribPackages_WebsocketFilter(t *testing.T) {
+	dir := t.TempDir()
+
+	restore := v3.SetContribV3VersionFetcher(func(string) (string, error) {
+		return "v1.3.4", nil
+	})
+	t.Cleanup(restore)
+
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/contrib/websocket"
+	"github.com/gofiber/fiber/v3"
+)
+
+func routes(app *fiber.App, c string) {
+	app.Get("/ws", websocket.New(func(*websocket.Conn) {}, websocket.Config{
+		Filter: filterFor(c),
+	}))
+}
+
+func filterFor(string) func(fiber.Ctx) bool { return nil }
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t\tNext: func(ctx fiber.Ctx) bool { return !filterFor(c)(ctx) },\n")
+}

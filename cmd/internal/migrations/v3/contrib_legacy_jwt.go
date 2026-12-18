@@ -17,6 +17,9 @@ var legacyJWTPath = regexp.MustCompile(`^github\.com/gofiber/jwt(?:/v\d+)?$`)
 // file that imported it without a name still uses.
 const legacyJWTName = "jwtware"
 
+// contribJWT is the module of contrib that the jwt middleware is in.
+const contribJWT = "jwt"
+
 // migrateLegacyJWTImport moves the import of the standalone jwt module to the jwt package
 // of contrib for v3. An import without a name gets the one the package had, so that the
 // code keeps compiling whatever name the new package is known by and goimports does not
@@ -36,7 +39,7 @@ func migrateLegacyJWTImport(content string) string {
 			continue
 		}
 
-		target := strconv.Quote(contribV3Prefix + "jwt")
+		target := strconv.Quote(contribV3Prefix + contribJWT)
 		if spec.Name == nil {
 			target = legacyJWTName + " " + target
 		}
@@ -62,13 +65,13 @@ func legacyJWTModules(goMod string) []string {
 	return paths
 }
 
-// updateLegacyJWTRequirement moves the requirement of the standalone jwt module to the jwt
-// module of contrib. The requirement is the only directive that moves: a replace of the old
-// module points at a copy or a fork of the old module, which cannot stand in for the new
-// one, and it applies to nothing once the requirement is gone, and an exclude names a
-// version of the old module. The requirement is found by the parser, because a line of a
-// block reads the same in a require, a replace and an exclude block.
-func updateLegacyJWTRequirement(goMod, oldPath, version string) string {
+// moveRequirement turns each requirement of oldPath into one of newPath at version, which
+// can be the same module at another release. The requirement is the only directive that
+// moves: a replace of the old module points at a copy or a fork of the old module, which
+// cannot stand in for the new one, and it applies to nothing once the requirement is gone,
+// and an exclude names a version of the old module. The requirement is found by the parser,
+// because a line of a block reads the same in a require, a replace and an exclude block.
+func moveRequirement(goMod, oldPath, newPath, version string) string {
 	file, err := modfile.ParseLax("go.mod", []byte(goMod), nil)
 	if err != nil {
 		return goMod
@@ -86,7 +89,7 @@ func updateLegacyJWTRequirement(goMod, oldPath, version string) string {
 		if !req.Syntax.InBlock {
 			verb = "require "
 		}
-		goMod = goMod[:req.Syntax.Start.Byte] + verb + contribV3Prefix + "jwt " + version + goMod[req.Syntax.End.Byte:]
+		goMod = goMod[:req.Syntax.Start.Byte] + verb + newPath + " " + version + goMod[req.Syntax.End.Byte:]
 	}
 	return goMod
 }
