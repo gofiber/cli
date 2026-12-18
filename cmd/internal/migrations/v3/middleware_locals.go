@@ -36,7 +36,7 @@ var localsValues = []localsValue{
 	{mw: mwCSRF, field: "HandlerContextKey", def: "fiber.csrf.handler", fn: "HandlerFromContext", pointer: true},
 	{mw: "basicauth", field: "ContextUsername", def: "username", fn: "UsernameFromContext"},
 	{mw: "basicauth", field: "ContextPassword", def: "password"},
-	{mw: "session", field: fieldContextKey, dropOnly: true},
+	{mw: mwSession, field: fieldContextKey, dropOnly: true},
 }
 
 func init() {
