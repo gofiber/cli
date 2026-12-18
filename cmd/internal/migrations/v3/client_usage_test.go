@@ -2,8 +2,8 @@ package v3_test
 
 import (
 	"bytes"
-	"go/format"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,1720 +12,410 @@ import (
 	"github.com/gofiber/cli/cmd/internal/migrations/v3"
 )
 
-func Test_MigrateClientUsage(t *testing.T) {
+// An agent becomes a request of the client package, statement by statement, and its result
+// keeps the three values of v2, so the code that reads them, errs included, stays as it was.
+// An errs of another function is not touched.
+func Test_MigrateClientUsage_SimpleAgent(t *testing.T) {
 	t.Parallel()
 
-	dir, err := os.MkdirTemp("", "mclient")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
+	dir := t.TempDir()
 	file := writeTempFile(t, dir, `package main
 
 import (
-    "encoding/json"
+	"errors"
+	"time"
 
-    "github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3"
 )
 
-func getSomething(c *fiber.Ctx) (err error) {
-    agent := fiber.Get("https://example.com")
-    statusCode, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "errs": errs,
-        })
-    }
-
-    var something fiber.Map
-    err = json.Unmarshal(body, &something)
-    if err != nil {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "err": err,
-        })
-    }
-
-    postAgent := fiber.Post("https://example.com")
-    postAgent.BodyString("{\"name\":\"fiber\"}")
-    postCode, postBody, errs := postAgent.Bytes()
-    if len(errs) > 0 {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "errs": errs,
-        })
-    }
-
-    text := fiber.Get("https://example.com/text")
-    textStatus, textBody, errs := text.String()
-    if len(errs) > 0 {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "errs": errs,
-        })
-    }
-
-    var structured map[string]any
-    structAgent := fiber.Get("https://example.com/json")
-    structStatus, structBody, errs := structAgent.Struct(&structured)
-    if len(errs) > 0 {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "errs": errs,
-        })
-    }
-
-    return c.Status(statusCode + postCode + textStatus + structStatus).JSON(fiber.Map{
-        "first":    something,
-        "second":   string(postBody),
-        "third":    textBody,
-        "fourth":   structBody,
-        "combined": structured,
-    })
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "encoding/json"
-
-    "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func getSomething(c *fiber.Ctx) (err error) {
-    agent, err := client.Get("https://example.com")
-    var statusCode int
-    var body []byte
-    if err == nil {
-        statusCode = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "err": err,
-        })
-    }
-
-    var something fiber.Map
-    err = json.Unmarshal(body, &something)
-    if err != nil {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "err": err,
-        })
-    }
-
-    postAgent, err := client.Post("https://example.com", client.Config{Body: "{\"name\":\"fiber\"}"})
-    var postCode int
-    var postBody []byte
-    if err == nil {
-        postCode = postAgent.StatusCode()
-        postBody = postAgent.Body()
-    }
-    if err != nil {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "err": err,
-        })
-    }
-
-    text, err := client.Get("https://example.com/text")
-    var textStatus int
-    var textBody string
-    if err == nil {
-        textStatus = text.StatusCode()
-        textBody = text.String()
-    }
-    if err != nil {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "err": err,
-        })
-    }
-
-    var structured map[string]any
-    structAgent, err := client.Get("https://example.com/json")
-    var structStatus int
-    var structBody []byte
-    if err == nil {
-        structStatus = structAgent.StatusCode()
-        structBody = structAgent.Body()
-        err = structAgent.JSON(&structured)
-    }
-    if err != nil {
-        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "err": err,
-        })
-    }
-
-    return c.Status(statusCode + postCode + textStatus + structStatus).JSON(fiber.Map{
-        "first":    something,
-        "second":   string(postBody),
-        "third":    textBody,
-        "fourth":   structBody,
-        "combined": structured,
-    })
-}`)
-
-	assert.Equal(t, expected, content)
-	assert.Contains(t, buf.String(), "Migrating client usage")
+func fetch(c fiber.Ctx) error {
+	agent := fiber.Get("https://example.com/api")
+	agent.Set("Accept", "application/json")
+	agent.Set("User-Agent", "inventory/2.1")
+	agent.Timeout(5 * time.Second)
+	code, body, errs := agent.Bytes()
+	if len(errs) > 0 {
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"errs": errs})
+	}
+	return c.Status(code).Send(body)
 }
 
-func Test_MigrateClientUsage_NoChanges(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientnone")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import "github.com/gofiber/fiber/v3"
-
-func handler(c *fiber.Ctx) error {
-    return c.SendStatus(fiber.StatusOK)
-}`)
+func validate(name string) (err error) {
+	var errs []error
+	if name == "" {
+		errs = append(errs, errors.New("name"))
+	}
+	if len(errs) > 0 {
+		err = errs[0]
+	}
+	return err
+}
+`)
 
 	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
 
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
+	assert.Equal(t, `package main
 
-import "github.com/gofiber/fiber/v3"
+import (
+	"errors"
+	"time"
 
-func handler(c *fiber.Ctx) error {
-    return c.SendStatus(fiber.StatusOK)
-}`)
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/client"
+)
 
-	assert.Equal(t, expected, content)
+func fetch(c fiber.Ctx) error {
+	agent := client.New().R().SetMethod("GET").SetURL("https://example.com/api")
+	agent.SetHeader("Accept", "application/json")
+	agent.SetUserAgent("inventory/2.1")
+	// TODO: v3 reports a timeout as client.ErrTimeoutOrCancel; v2 reported fasthttp.ErrTimeout
+	agent.SetTimeout(5 * time.Second)
+	code, body, errs := func() (int, []byte, []error) {
+		resp, err := agent.Send()
+		if err != nil {
+			return 0, nil, []error{err}
+		}
+		defer resp.Close()
+		return resp.StatusCode(), append([]byte(nil), resp.Body()...), nil
+	}()
+	if len(errs) > 0 {
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"errs": errs})
+	}
+	return c.Status(code).Send(body)
+}
+
+func validate(name string) (err error) {
+	var errs []error
+	if name == "" {
+		errs = append(errs, errors.New("name"))
+	}
+	if len(errs) > 0 {
+		err = errs[0]
+	}
+	return err
+}
+`, readFile(t, file))
+	assert.Equal(t, "Migrating client usage\n", buf.String())
+
+	// A second run finds nothing left to migrate.
+	buf.Reset()
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
 	assert.Empty(t, buf.String())
 }
 
-func Test_MigrateClientUsage_UpdatesSingleImports(t *testing.T) {
+// The flow of AcquireAgent keeps each statement where it was, an option set inside an if
+// included; the Parse step of v2 has no counterpart, since v3 reports a URL it cannot use
+// when the request is sent. Two agents of two functions are migrated each on its own.
+func Test_MigrateClientUsage_AcquireAgent(t *testing.T) {
 	t.Parallel()
 
-	dir, err := os.MkdirTemp("", "mclientsingle")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
 
+import (
+	"strings"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+type order struct{ ID int }
+
+func create(base, token string, payload []byte) (int, error) {
+	a := fiber.AcquireAgent()
+	defer fiber.ReleaseAgent(a)
+	req := a.Request()
+	req.Header.SetMethod(fiber.MethodPost)
+	req.SetRequestURI(base + "/orders")
+	req.Header.SetContentType(fiber.MIMEApplicationJSON)
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	if token == "" {
+		req.Header.Set("X-Anonymous", "1")
+	}
+	req.SetBody(payload)
+	if err := a.Parse(); err != nil {
+		return 0, err
+	}
+	var out order
+	if code, _, errs := a.Struct(&out); len(errs) > 0 {
+		return code, errs[0]
+	}
+	return out.ID, nil
+}
+
+func remove(base string) (string, error) {
+	a := fiber.AcquireAgent()
+	req := a.Request()
+	req.Header.SetMethod(fiber.MethodDelete)
+	req.SetRequestURI(base + "/orders/42")
+	if err := a.Parse(); err != nil {
+		return "", err
+	}
+	_, body, errs := a.String()
+	if len(errs) > 0 {
+		return "", errs[0]
+	}
+	return body, nil
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"strings"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/client"
+)
+
+type order struct{ ID int }
+
+func create(base, token string, payload []byte) (int, error) {
+	a := client.New().R()
+	defer client.ReleaseRequest(a)
+	req := a
+	req.SetMethod(fiber.MethodPost)
+	req.SetURL(base + "/orders")
+	req.SetHeader("Content-Type", fiber.MIMEApplicationJSON)
+	req.SetHeader("Authorization", "Bearer "+strings.TrimSpace(token))
+	if token == "" {
+		req.SetHeader("X-Anonymous", "1")
+	}
+	req.SetRawBody(payload)
+	var out order
+	if code, _, errs := func() (int, []byte, []error) {
+		resp, err := a.Send()
+		if err != nil {
+			return 0, nil, []error{err}
+		}
+		defer resp.Close()
+		body := append([]byte(nil), resp.Body()...)
+		if err := resp.JSON(&out); err != nil {
+			return resp.StatusCode(), body, []error{err}
+		}
+		return resp.StatusCode(), body, nil
+	}(); len(errs) > 0 {
+		return code, errs[0]
+	}
+	return out.ID, nil
+}
+
+func remove(base string) (string, error) {
+	a := client.New().R()
+	req := a
+	req.SetMethod(fiber.MethodDelete)
+	req.SetURL(base + "/orders/42")
+	_, body, errs := func() (int, string, []error) {
+		resp, err := a.Send()
+		if err != nil {
+			return 0, "", []error{err}
+		}
+		defer resp.Close()
+		return resp.StatusCode(), string(resp.Body()), nil
+	}()
+	if len(errs) > 0 {
+		return "", errs[0]
+	}
+	return body, nil
+}
+`, readFile(t, file))
+}
+
+// An agent the migration does not understand every use of is left as it is, with a note,
+// and so is any other code of the client of v2; the files that hold such notes are named.
+func Test_MigrateClientUsage_LeavesUnknownUsesWithNotes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
 	file := writeTempFile(t, dir, `package main
 
 import "github.com/gofiber/fiber/v3"
 
-func deleteSomething() {
-    agent := fiber.Delete("https://example.com/delete")
-    statusCode, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    _ = statusCode
-    _ = body
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func deleteSomething() {
-    agent, err := client.Delete("https://example.com/delete")
-    var statusCode int
-    var body []byte
-    if err == nil {
-        statusCode = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    _ = statusCode
-    _ = body
-}`)
-
-	assert.Equal(t, expected, content)
+func upload(path string) error {
+	a := fiber.Post("https://example.com/upload")
+	a.SendFile(path, "file")
+	_, _, errs := a.Bytes()
+	if len(errs) > 0 {
+		return errs[0]
+	}
+	return nil
 }
 
-func Test_MigrateClientUsage_RewritesAcquireAgentStruct(t *testing.T) {
+func send(a *fiber.Agent) {
+	_, _, _ = a.Bytes()
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func upload(path string) error {
+	// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)
+	a := fiber.Post("https://example.com/upload")
+	a.SendFile(path, "file")
+	_, _, errs := a.Bytes()
+	if len(errs) > 0 {
+		return errs[0]
+	}
+	return nil
+}
+
+// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)
+func send(a *fiber.Agent) {
+	_, _, _ = a.Bytes()
+}
+`, readFile(t, file))
+	assert.Equal(t, "Migrating client usage\nClient code left to migrate by hand, marked with a TODO note:\n  main.go\n", buf.String())
+
+	// The notes are not added again.
+	before := readFile(t, file)
+	buf.Reset()
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+	assert.Equal(t, before, readFile(t, file))
+	assert.Empty(t, buf.String())
+}
+
+// A result asked of an agent made in the same expression, and options of v2 that map to
+// settings of the request or of its client.
+func Test_MigrateClientUsage_ChainsAndOptions(t *testing.T) {
 	t.Parallel()
 
-	dir, err := os.MkdirTemp("", "mclientagent")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
+	dir := t.TempDir()
 	file := writeTempFile(t, dir, `package main
 
 import (
-    "fmt"
+	"crypto/tls"
 
-    "github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3"
 )
 
-func handler(ctx *fiber.Ctx, code string) error {
-    var (
-        retCode int
-        retBody []byte
-        errs    []error
-        t       map[string]any
-    )
+type note struct{ Text string }
 
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("accept", "application/json")
-    req.SetRequestURI(fmt.Sprintf("https://github.com/login/oauth/access_token?code=%s", code))
-    if err := a.Parse(); err != nil {
-        return err
-    }
-
-    if retCode, retBody, errs = a.Struct(&t); len(errs) > 0 {
-        return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "errs": errs,
-        })
-    }
-
-    _ = retCode
-    _ = retBody
-    return nil
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func handler(ctx *fiber.Ctx, code string) error {
-    var (
-        retCode int
-        retBody []byte
-        errs    []error
-        t       map[string]any
-    )
-
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://github.com/login/oauth/access_token?code=%s", code))
-    req.SetHeader("accept", "application/json")
-    resp, err := req.Send()
-    if err != nil {
-        return err
-    }
-    if err == nil {
-        retCode = resp.StatusCode()
-        retBody = resp.Body()
-        err = resp.JSON(&t)
-    }
-    if err != nil {
-        return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "err": err,
-        })
-    }
-
-    _ = retCode
-    _ = retBody
-    return nil
-}`)
-
-	assert.Equal(t, expected, content)
+func post(cfg *tls.Config) (int, string, []error) {
+	return fiber.Post("https://example.com/notes").JSON(note{Text: "x"}).String()
 }
 
-func Test_MigrateClientUsage_RewritesAcquireAgentStructWithVarsBetweenParseAndCall(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientagentvars")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func handler(ctx *fiber.Ctx, code string) error {
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("accept", "application/json")
-    req.SetRequestURI(fmt.Sprintf("https://github.com/login/oauth/access_token?code=%s", code))
-    if err := a.Parse(); err != nil {
-        return err
-    }
-
-    var retCode int
-    var retBody []byte
-    var errs []error
-    var t map[string]any
-
-    if retCode, retBody, errs = a.Struct(&t); len(errs) > 0 {
-        return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "errs": errs,
-        })
-    }
-
-    var err error
-    _ = err
-    return nil
-}`)
+func search() []error {
+	a := fiber.Get("https://example.com/search")
+	a.QueryString("q=fiber&page=2")
+	a.BasicAuth("john", "doe")
+	a.Referer("https://example.com")
+	a.TLSConfig(&tls.Config{MinVersion: tls.VersionTLS13})
+	a.Debug()
+	a.Reuse()
+	_, _, errs := a.Bytes()
+	return errs
+}
+`)
 
 	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
 
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func handler(ctx *fiber.Ctx, code string) error {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://github.com/login/oauth/access_token?code=%s", code))
-    req.SetHeader("accept", "application/json")
-    var retCode int
-    var retBody []byte
-    var t map[string]any
-    resp, clientErr := req.Send()
-    if clientErr != nil {
-        return clientErr
-    }
-    if clientErr == nil {
-        retCode = resp.StatusCode()
-        retBody = resp.Body()
-        clientErr = resp.JSON(&t)
-    }
-    if clientErr != nil {
-        return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-            "clientErr": clientErr,
-        })
-    }
-    _ = retCode
-    _ = retBody
-
-    var err error
-    _ = err
-    return nil
-}`)
-
-	assert.Equal(t, expected, content)
+	content := readFile(t, file)
+	assert.Contains(t, content, `	// TODO: v3 sends a JSON body with Accept: application/json; v2 sent no Accept header
+	return func() (int, string, []error) {
+		resp, err := client.New().R().SetMethod("POST").SetURL("https://example.com/notes").SetJSON(note{Text: "x"}).Send()
+		if err != nil {
+			return 0, "", []error{err}
+		}
+		defer resp.Close()
+		return resp.StatusCode(), string(resp.Body()), nil
+	}()
+`)
+	assert.Contains(t, content, `	a := client.New().R().SetMethod("GET").SetURL("https://example.com/search")
+	a.SetURL("https://example.com/search?q=fiber&page=2")
+	a.SetHeader("Authorization", "Basic am9objpkb2U=")
+	a.SetReferer("https://example.com")
+	a.Client().SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS13})
+	a.Client().Debug()
+	_, _, errs := func() (int, []byte, []error) {
+`)
 }
 
-func Test_MigrateClientUsage_RewritesHeadersQueriesAndTimeout(t *testing.T) {
+// A file that already has a name client keeps it: the package is imported under another
+// name.
+func Test_MigrateClientUsage_ClientNameTaken(t *testing.T) {
 	t.Parallel()
 
-	dir, err := os.MkdirTemp("", "mclientheaders")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-    "time"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func demo() {
-    agent := fiber.Get("https://api.example.com/data")
-    agent.Set("X-Custom-Header", "my-value")
-    agent.QueryString("user=john&active=true")
-    statusCode, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        fmt.Println("Request failed:", errs)
-    }
-
-    data := fiber.Map{"name": "Alice", "age": 30}
-    poster := fiber.Post("https://api.example.com/users")
-    poster.JSON(data)
-    postStatus, postBody, errs := poster.Bytes()
-    if len(errs) > 0 {
-        fmt.Println("Error:", errs)
-    }
-
-    slow := fiber.Get("https://api.example.com/slow-data")
-    slow.Timeout(2 * time.Second)
-    slowStatus, slowBody, errs := slow.String()
-    if len(errs) > 0 {
-        fmt.Println("Request timed out or failed:", errs)
-    }
-
-    _ = statusCode
-    _ = body
-    _ = postStatus
-    _ = postBody
-    _ = slowStatus
-    _ = slowBody
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-    "time"
-
-    "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func demo() {
-    agent, err := client.Get("https://api.example.com/data", client.Config{Header: map[string]string{"X-Custom-Header": "my-value"}, Param: map[string]string{"active": "true", "user": "john"}})
-    var statusCode int
-    var body []byte
-    if err == nil {
-        statusCode = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        fmt.Println("Request failed:", err)
-    }
-
-    data := fiber.Map{"name": "Alice", "age": 30}
-    poster, err := client.Post("https://api.example.com/users", client.Config{Body: data})
-    var postStatus int
-    var postBody []byte
-    if err == nil {
-        postStatus = poster.StatusCode()
-        postBody = poster.Body()
-    }
-    if err != nil {
-        fmt.Println("Error:", err)
-    }
-
-    slow, err := client.Get("https://api.example.com/slow-data", client.Config{Timeout: 2 * time.Second})
-    var slowStatus int
-    var slowBody string
-    if err == nil {
-        slowStatus = slow.StatusCode()
-        slowBody = slow.String()
-    }
-    if err != nil {
-        fmt.Println("Request timed out or failed:", err)
-    }
-
-    _ = statusCode
-    _ = body
-    _ = postStatus
-    _ = postBody
-    _ = slowStatus
-    _ = slowBody
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_RewritesParseBytesFlow(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparse")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "encoding/json"
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func main() {
-    a := fiber.AcquireAgent()
-    defer fiber.ReleaseAgent(a)
-
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodGet)
-    req.SetRequestURI("https://httpbin.org/json")
-
-    if err := a.Parse(); err != nil {
-        panic(err)
-    }
-
-    status, body, errs := a.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    var out map[string]any
-    if err := json.Unmarshal(body, &out); err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Title:", out["slideshow"])
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "encoding/json"
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("GET")
-    req.SetURL("https://httpbin.org/json")
-    resp, err := req.Send()
-    if err != nil {
-        panic(err)
-    }
-    var status int
-    var body []byte
-    if err == nil {
-        status = resp.StatusCode()
-        body = resp.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    var out map[string]any
-    if err := json.Unmarshal(body, &out); err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Title:", out["slideshow"])
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_RewritesParseBytesFlowWithBody(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparsebody")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func main() {
-    a := fiber.AcquireAgent()
-    defer fiber.ReleaseAgent(a)
-
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("Content-Type", "application/json")
-    req.SetBodyString("{\"demo\":true}")
-    req.SetRequestURI("https://httpbin.org/post")
-
-    if err := a.Parse(); err != nil {
-        panic(err)
-    }
-
-    status, body, errs := a.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL("https://httpbin.org/post")
-    req.SetHeader("Content-Type", "application/json")
-    req.SetRawBody([]byte("{\"demo\":true}"))
-    resp, err := req.Send()
-    if err != nil {
-        panic(err)
-    }
-    var status int
-    var body []byte
-    if err == nil {
-        status = resp.StatusCode()
-        body = resp.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_RewritesBasicAuth(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientbasic")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func main() {
-    agent := fiber.Get("http://localhost:3000")
-    agent.BasicAuth("john", "doe")
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    agent, err := client.Get("http://localhost:3000", client.Config{Header: map[string]string{"Authorization": "Basic am9objpkb2U="}})
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_RewritesTLSConfig(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclienttls")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "crypto/tls"
-    "crypto/x509"
-    "fmt"
-    "os"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func main() {
-    pool, _ := x509.SystemCertPool()
-    cert, _ := os.ReadFile("ssl.cert")
-    pool.AppendCertsFromPEM(cert)
-
-    agent := fiber.Get("https://localhost:3000")
-    agent.TLSConfig(&tls.Config{RootCAs: pool})
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "crypto/tls"
-    "crypto/x509"
-    "fmt"
-    "os"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    pool, _ := x509.SystemCertPool()
-    cert, _ := os.ReadFile("ssl.cert")
-    pool.AppendCertsFromPEM(cert)
-
-    agent, err := client.Get("https://localhost:3000", client.Config{TLSConfig: &tls.Config{RootCAs: pool}})
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_RewritesDebugAndReuse(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientdebug")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func main() {
-    agent := fiber.Get("http://localhost:3000")
-    agent.Debug()
-    agent.Reuse()
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	// Debug() and Reuse() are removed as they don't exist in v3
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    agent, err := client.Get("http://localhost:3000")
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_RemovesFiberImportWhenUnused(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientimport")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func main() {
-    agent := fiber.Get("http://localhost:3000")
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	// fiber import should be removed as it's no longer used
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    agent, err := client.Get("http://localhost:3000")
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_KeepsFiberImportWhenUsed(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientkeep")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func main() {
-    agent := fiber.Get("http://localhost:3000")
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-    fmt.Println("StatusOK:", fiber.StatusOK)
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	// fiber import should be kept as fiber.StatusOK is still used
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    agent, err := client.Get("http://localhost:3000")
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-    fmt.Println("StatusOK:", fiber.StatusOK)
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentWithoutParseBlock(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientacquire")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	// This is the exact example from the user's request
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("accept", "application/json")
-    req.SetRequestURI(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    if err := a.Parse(); err != nil {
-        fmt.Printf("could not create HTTP request: %v", err)
-    }
-
-    status, body, errs := a.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    req.SetHeader("accept", "application/json")
-    resp, err := req.Send()
-    if err != nil {
-        fmt.Printf("could not create HTTP request: %v", err)
-    }
-    var status int
-    var body []byte
-    if err == nil {
-        status = resp.StatusCode()
-        body = resp.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Status:", status)
-    fmt.Println("Body:", string(body))
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentOnlyParse(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparseonly")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/log"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("accept", "application/json")
-    req.SetRequestURI(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    if err := a.Parse(); err != nil {
-        log.Errorf("could not create HTTP request: %v", err)
-    }
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-    "github.com/gofiber/fiber/v3/log"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    req.SetHeader("accept", "application/json")
-    _, err := req.Send()
-    if err != nil {
-        log.Errorf("could not create HTTP request: %v", err)
-    }
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentOnlyParseWithExistingErr(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparsewitherr")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    var err error
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("accept", "application/json")
-    req.SetRequestURI(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    if err := a.Parse(); err != nil {
-        panic(err)
-    }
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    var err error
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    req.SetHeader("accept", "application/json")
-    _, err = req.Send()
-    if err != nil {
-        panic(err)
-    }
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentOnlyParseAvoidsErrCollisions(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparsecollision")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/log"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("accept", "application/json")
-    req.SetRequestURI(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    if err := a.Parse(); err != nil {
-        log.Errorf("could not create HTTP request: %v", err)
-    }
-    var err error
-    _ = err
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-    "github.com/gofiber/fiber/v3/log"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    req.SetHeader("accept", "application/json")
-    _, clientErr := req.Send()
-    if clientErr != nil {
-        log.Errorf("could not create HTTP request: %v", clientErr)
-    }
-    var err error
-    _ = err
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentOnlyParseKeepsTrailingCode(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparsepreserve")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func handler(code string) {
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.SetRequestURI(fmt.Sprintf("https://example.com/auth?code=%s", code))
-    if err := a.Parse(); err != nil {
-        fmt.Println(err)
-    }
-    // keep
-    value := 123
-    _ = value
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func handler(code string) {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://example.com/auth?code=%s", code))
-    _, err := req.Send()
-    if err != nil {
-        fmt.Println(err)
-    }
-    // keep
-    value := 123
-    _ = value
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentOnlyParseIgnoresErrLikeVarNames(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparsevarblock")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "github.com/gofiber/fiber/v3"
-)
-
-var (
-    errMsg string
-)
-
-func handler() {
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodGet)
-    req.SetRequestURI("https://example.com")
-    if err := a.Parse(); err != nil {
-        println(err)
-    }
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "github.com/gofiber/fiber/v3/client"
-)
-
-var (
-    errMsg string
-)
-
-func handler() {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("GET")
-    req.SetURL("https://example.com")
-    _, err := req.Send()
-    if err != nil {
-        println(err)
-    }
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentOnlyParseIgnoresErrLikeNames(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparsealiases")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodPost)
-    req.Header.Set("accept", "application/json")
-    req.SetRequestURI(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    if err := a.Parse(); err != nil {
-        fmt.Printf("could not create HTTP request: %v", err)
-    }
-
-    var errMsg string
-    _ = errMsg
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-var (
-    ClientID     = "id"
-    ClientSecret = "secret"
-)
-
-func handler(code string) {
-    a := client.New()
-    req := a.R()
-    req.SetMethod("POST")
-    req.SetURL(fmt.Sprintf("https://github.com/login/oauth/access_token?client_id=%s&client_secret=%s&code=%s", ClientID, ClientSecret, code))
-    req.SetHeader("accept", "application/json")
-    _, err := req.Send()
-    if err != nil {
-        fmt.Printf("could not create HTTP request: %v", err)
-    }
-
-    var errMsg string
-    _ = errMsg
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_AcquireAgentOnlyParseRespectsErrsSlice(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientparseerrs")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3"
-)
-
-func handler(url string) {
-    var errs []error
-
-    a := fiber.AcquireAgent()
-    req := a.Request()
-    req.Header.SetMethod(fiber.MethodGet)
-    req.SetRequestURI(url)
-    if err := a.Parse(); err != nil {
-        errs = append(errs, err)
-    }
-
-    fmt.Println(errs)
-}`)
-
-	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func handler(url string) {
-    var errs []error
-
-    a := client.New()
-    req := a.R()
-    req.SetMethod("GET")
-    req.SetURL(url)
-    _, err := req.Send()
-    if err != nil {
-        errs = append(errs, err)
-    }
-
-    fmt.Println(errs)
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func Test_MigrateClientUsage_RemovesSingleLineImport(t *testing.T) {
-	t.Parallel()
-
-	dir, err := os.MkdirTemp("", "mclientsingle")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	// Single-line import without block
+	dir := t.TempDir()
 	file := writeTempFile(t, dir, `package main
 
 import "github.com/gofiber/fiber/v3"
 
-func main() {
-    agent := fiber.Get("http://localhost:3000")
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-    _ = status
-    _ = body
-}`)
+var client = "inventory"
+
+func fetch() []error {
+	_, _, errs := fiber.Get("https://example.com/" + client).Bytes()
+	return errs
+}
+`)
 
 	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
 
-	content := gofmtSource(t, readFile(t, file))
-	// The ensureImport function converts single-line imports to block imports
-	expected := gofmtSource(t, `package main
-
-import (
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    agent, err := client.Get("http://localhost:3000")
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-    _ = status
-    _ = body
-}`)
-
-	assert.Equal(t, expected, content)
+	content := readFile(t, file)
+	assert.Contains(t, content, "\tfiberclient \"github.com/gofiber/fiber/v3/client\"\n")
+	assert.Contains(t, content, `resp, err := fiberclient.New().R().SetMethod("GET").SetURL("https://example.com/" + client).Send()`)
 }
 
-func Test_MigrateClientUsage_RemovesAliasedImport(t *testing.T) {
+// A file without client code is left alone.
+func Test_MigrateClientUsage_NoChanges(t *testing.T) {
 	t.Parallel()
 
-	dir, err := os.MkdirTemp("", "mclientalias")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
+	dir := t.TempDir()
+	src := `package main
 
-	// Aliased import
-	file := writeTempFile(t, dir, `package main
-
-import (
-    "fmt"
-
-    f "github.com/gofiber/fiber/v3"
-)
+import "github.com/gofiber/fiber/v3"
 
 func main() {
-    agent := f.Get("http://localhost:3000")
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-    fmt.Println(status, string(body))
-}`)
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Get("X")) })
+}
+`
+	file := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(file, []byte(src), 0o600))
 
 	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
-
-	content := gofmtSource(t, readFile(t, file))
-	// The aliased import f "..." should be removed since f. is no longer used
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    agent, err := client.Get("http://localhost:3000")
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-    fmt.Println(status, string(body))
-}`)
-
-	assert.Equal(t, expected, content)
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+	assert.Equal(t, src, readFile(t, file))
+	assert.Empty(t, buf.String())
 }
 
-func Test_MigrateClientUsage_KeepsAliasedImportWhenUsed(t *testing.T) {
+// The options of v2 that v3 does otherwise: a body sent without a Content-Type keeps the one
+// v2 gave it, and a JSON body next to an Accept header of the agent, which v3 would replace,
+// is left with a note.
+func Test_MigrateClientUsage_BodyHeaders(t *testing.T) {
 	t.Parallel()
 
-	dir, err := os.MkdirTemp("", "mclientaliaskeep")
-	require.NoError(t, err)
-	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
-
-	// Aliased import that's still used
+	dir := t.TempDir()
 	file := writeTempFile(t, dir, `package main
 
-import (
-    "fmt"
+import "github.com/gofiber/fiber/v3"
 
-    f "github.com/gofiber/fiber/v3"
-)
+func send(body string, v any) []error {
+	a := fiber.Post("https://example.com/raw")
+	a.BodyString(body)
+	_, _, errs := a.Bytes()
 
-func main() {
-    agent := f.Get("http://localhost:3000")
-    status, body, errs := agent.Bytes()
-    if len(errs) > 0 {
-        panic(errs)
-    }
-    fmt.Println(status, string(body))
-    fmt.Println("StatusOK:", f.StatusOK)
-}`)
+	j := fiber.Post("https://example.com/json")
+	j.Set("Accept", "application/xml")
+	j.JSON(v)
+	_, _, errs2 := j.Bytes()
+	return append(errs, errs2...)
+}
+`)
 
 	var buf bytes.Buffer
-	cmd := newCmd(&buf)
-	require.NoError(t, v3.MigrateClientUsage(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
 
-	content := gofmtSource(t, readFile(t, file))
-	// The aliased import f "..." should be kept since f.StatusOK is still used
-	expected := gofmtSource(t, `package main
-
-import (
-    "fmt"
-
-    f "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/client"
-)
-
-func main() {
-    agent, err := client.Get("http://localhost:3000")
-    var status int
-    var body []byte
-    if err == nil {
-        status = agent.StatusCode()
-        body = agent.Body()
-    }
-    if err != nil {
-        panic(err)
-    }
-    fmt.Println(status, string(body))
-    fmt.Println("StatusOK:", f.StatusOK)
-}`)
-
-	assert.Equal(t, expected, content)
-}
-
-func gofmtSource(t *testing.T, src string) string {
-	t.Helper()
-
-	formatted, err := format.Source([]byte(src))
-	require.NoError(t, err)
-	return string(formatted)
+	content := readFile(t, file)
+	assert.Contains(t, content, "\ta.SetRawBody([]byte(body)).SetHeader(\"Content-Type\", \"application/octet-stream\")\n")
+	assert.Contains(t, content, "\t// TODO: migrate this use of the client of v2 to the client package by hand (see \"Client package\" in the v3 migration guide)\n\tj := fiber.Post(\"https://example.com/json\")\n")
 }

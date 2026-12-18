@@ -3,7 +3,8 @@ package v3
 import (
 	"encoding/base64"
 	"fmt"
-	"maps"
+	"go/ast"
+	"go/token"
 	"regexp"
 	"slices"
 	"strconv"
@@ -15,93 +16,65 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
-var (
-	// Error handling patterns
-	clientErrIfPattern      = regexp.MustCompile(`if\s+len\(\s*errs\s*\)\s*>\s*0\s*{`)
-	clientErrLenPattern     = regexp.MustCompile(`\blen\(errs\)`)
-	clientErrComparePattern = regexp.MustCompile(`err\s*!=\s*nil\s*>\s*0`)
-	clientErrMapPattern     = regexp.MustCompile(`"errs"\s*:\s*errs`)
-	clientErrsDeclPattern   = regexp.MustCompile(`(?m)^\s*var\s+errs\b`)
-
-	// Non-alias-dependent patterns
-	requestFromAgent    = regexp.MustCompile(`^([ \t]*)(\w+)\s*:=\s*(\w+)\.Request\(\)\s*$`)
-	headerMethodPattern = regexp.MustCompile(`^([ \t]*)(\w+)\.Header\.SetMethod\(([^)]*)\)\s*$`)
-	headerSetPattern    = regexp.MustCompile(`^([ \t]*)(\w+)\.Header\.Set\(([^,]+),\s*([^)]*)\)\s*$`)
-	requestURIPattern   = regexp.MustCompile(`^([ \t]*)(\w+)\.SetRequestURI\((.*)\)\s*$`)
-	parseCallPattern    = regexp.MustCompile(`^([ \t]*)if\s+err\s*:=\s*(\w+)\.Parse\(\);\s*err\s*!=\s*nil\s*{\s*$`)
-	requestBodyPattern  = regexp.MustCompile(`^([ \t]*)(\w+)\.(SetBody(?:String)?)\((.*)\)\s*$`)
-	structAssignPattern = regexp.MustCompile(`^([ \t]*)if\s+([^,]+?)\s*,\s*([^,]+?)\s*,\s*errs\s*([:=]?)=\s*(\w+)\.Struct\((.*)\);\s*len\(errs\)\s*>\s*0\s*{\s*$`)
-	bytesAssignPattern  = regexp.MustCompile(`^([ \t]*)([^,]+),\s*([^,]+),\s*errs\s*(=|:=)\s*(\w+)\.Bytes\(\)\s*$`)
-	stringAssignPattern = regexp.MustCompile(`^([ \t]*)([^,]+),\s*([^,]+),\s*errs\s*(=|:=)\s*(\w+)\.String\(\)\s*$`)
-)
-
-var (
-	// Agent method patterns (non-alias-dependent)
-	headerSetSimplePattern    = regexp.MustCompile(`^([ \t]*)(\w+)\.Set\(([^,]+),\s*([^)]*)\)\s*$`)
-	queryStringPattern        = regexp.MustCompile(`^([ \t]*)(\w+)\.QueryString\(([^)]*)\)\s*$`)
-	timeoutPattern            = regexp.MustCompile(`^([ \t]*)(\w+)\.Timeout\(([^)]*)\)\s*$`)
-	jsonBodyPattern           = regexp.MustCompile(`^([ \t]*)(\w+)\.JSON\(([^)]*)\)\s*$`)
-	bodyPattern               = regexp.MustCompile(`^([ \t]*)(\w+)\.(Body|BodyString)\(([^)]*)\)\s*$`)
-	basicAuthPattern          = regexp.MustCompile(`^([ \t]*)(\w+)\.BasicAuth\(([^,]+),\s*([^)]*)\)\s*$`)
-	tlsConfigPattern          = regexp.MustCompile(`^([ \t]*)(\w+)\.TLSConfig\(([^)]*)\)\s*$`)
-	debugPattern              = regexp.MustCompile(`^([ \t]*)(\w+)\.Debug\(([^)]*)\)\s*$`)
-	reusePattern              = regexp.MustCompile(`^([ \t]*)(\w+)\.Reuse\(\)\s*$`)
-	agentBytesCallPattern     = regexp.MustCompile(`^([ \t]*)([^,]+),\s*([^,]+),\s*errs\s*(=|:=)\s*(\w+)\.Bytes\(\)\s*$`)
-	agentStringCallPattern    = regexp.MustCompile(`^([ \t]*)([^,]+),\s*([^,]+),\s*errs\s*(=|:=)\s*(\w+)\.String\(\)\s*$`)
-	agentStructCallPattern    = regexp.MustCompile(`^([ \t]*)([^,]+),\s*([^,]+),\s*errs\s*(=|:=)\s*(\w+)\.Struct\((.+)\)\s*$`)
-	futureErrConflictPattern  = regexp.MustCompile(`\b(?:var\s+err\b|err\s*:=)`)   // detects future err declarations that would clash with injected err
-	futureErrsConflictPattern = regexp.MustCompile(`\b(?:var\s+errs\b|errs\s*:=)`) // errs will be renamed to err during rewrite
-)
-
-// buildAliasPatterns creates regex patterns for fiber package calls with given alias
-func buildAliasPatterns(alias string) map[string]*regexp.Regexp {
-	escaped := regexp.QuoteMeta(alias)
-	return map[string]*regexp.Regexp{
-		"simpleAgent":    regexp.MustCompile(`^([ \t]*)(\w+)\s*:=\s*` + escaped + `\.(Get|Head|Post|Put|Patch|Delete)\((.*)\)\s*$`),
-		"acquireAgent":   regexp.MustCompile(`(?m)^([ \t]*)(\w+)\s*:=\s*` + escaped + `\.AcquireAgent\(\)\s*$`),
-		"releaseAgent":   regexp.MustCompile(`(?m)^([ \t]*)defer\s+` + escaped + `\.ReleaseAgent\((\w+)\)\s*$`),
-		"bytesWithBody":  regexp.MustCompile(`(?m)([ \t]*)(\w+)\s*:=\s*` + escaped + `\.(Get|Head|Post|Put|Patch|Delete)\(([^)]*)\)\s*\n([ \t]*)(\w+)\.(Body|BodyString)\(([^)]*)\)\s*\n([ \t]*)(\w+)\s*,\s*(\w+)\s*,\s*errs\s*:=\s*(\w+)\.Bytes\(\)`),
-		"bytes":          regexp.MustCompile(`(?m)([ \t]*)(\w+)\s*:=\s*` + escaped + `\.(Get|Head|Post|Put|Patch|Delete)\(([^)]*)\)\s*\n([ \t]*)(\w+)\s*,\s*(\w+)\s*,\s*errs\s*:=\s*(\w+)\.Bytes\(\)`),
-		"stringWithBody": regexp.MustCompile(`(?m)([ \t]*)(\w+)\s*:=\s*` + escaped + `\.(Get|Head|Post|Put|Patch|Delete)\(([^)]*)\)\s*\n([ \t]*)(\w+)\.(Body|BodyString)\(([^)]*)\)\s*\n([ \t]*)(\w+)\s*,\s*(\w+)\s*,\s*errs\s*:=\s*(\w+)\.String\(\)`),
-		"string":         regexp.MustCompile(`(?m)([ \t]*)(\w+)\s*:=\s*` + escaped + `\.(Get|Head|Post|Put|Patch|Delete)\(([^)]*)\)\s*\n([ \t]*)(\w+)\s*,\s*(\w+)\s*,\s*errs\s*:=\s*(\w+)\.String\(\)`),
-		"structWithBody": regexp.MustCompile(`(?m)([ \t]*)(\w+)\s*:=\s*` + escaped + `\.(Get|Head|Post|Put|Patch|Delete)\(([^)]*)\)\s*\n([ \t]*)(\w+)\.(Body|BodyString)\(([^)]*)\)\s*\n([ \t]*)(\w+)\s*,\s*(\w+)\s*,\s*errs\s*:=\s*(\w+)\.Struct\(([^)]*)\)`),
-		"struct":         regexp.MustCompile(`(?m)([ \t]*)(\w+)\s*:=\s*` + escaped + `\.(Get|Head|Post|Put|Patch|Delete)\(([^)]*)\)\s*\n([ \t]*)(\w+)\s*,\s*(\w+)\s*,\s*errs\s*:=\s*(\w+)\.Struct\(([^)]*)\)`),
-	}
-}
-
 const (
-	callTypeString = "string"
-	defaultErrName = "err"
+	// jsonAcceptNote is put above a JSON body moved to v3, which also sends an Accept header.
+	jsonAcceptNote = "// TODO: v3 sends a JSON body with Accept: application/json; v2 sent no Accept header"
+	// timeoutNote is put above a timeout moved to v3, which reports it with another error.
+	timeoutNote = "// TODO: v3 reports a timeout as client.ErrTimeoutOrCancel; v2 reported fasthttp.ErrTimeout"
+
+	clientV3Path = "github.com/gofiber/fiber/v3/client"
+	// clientNote is put above the code of the client of v2 that the migration leaves.
+	clientNote = `// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)`
 )
 
+var (
+	// clientHint matches what a file that uses the client of v2 holds.
+	clientHint = regexp.MustCompile(`\.(?:AcquireAgent|ReleaseAgent|Agent|AcquireClient|Client|Args|FormFile|AcquireArgs|AcquireFormFile|AcquireResponse|Get|Head|Post|Put|Patch|Delete)\b`)
+
+	// agentMethods are the functions of v2's package that made an agent for one method.
+	agentMethods = map[string]string{
+		funcGet: "GET", "Head": "HEAD", "Post": "POST", "Put": "PUT", "Patch": "PATCH", "Delete": "DELETE",
+	}
+
+	// v2ClientIdents are the names of the client of v2 in the package of Fiber, which v3
+	// does not have: a reference to one that is left after the migration is given a note.
+	v2ClientIdents = map[string]bool{
+		"Agent": true, "Client": true, "Args": true, "FormFile": true, "Request": true, "Response": true,
+		"RetryIfFunc": true, "AcquireAgent": true, "ReleaseAgent": true, "AcquireClient": true,
+		"ReleaseClient": true, "AcquireArgs": true, "ReleaseArgs": true, "AcquireFormFile": true,
+		"ReleaseFormFile": true, "AcquireResponse": true, "ReleaseResponse": true,
+		funcGet: true, "Head": true, "Post": true, "Put": true, "Patch": true, "Delete": true,
+	}
+)
+
+// The levels of a chain of calls on a request of v3: setters of the request return it,
+// setters of its client return the client.
+const (
+	levelRequest = iota
+	levelClient
+)
+
+// MigrateClientUsage moves code of the HTTP client of v2 to the client package of v3.
+//
+// An agent, made with fiber.Get and the functions of the other methods or with
+// fiber.AcquireAgent, becomes a request of the client package, and every statement that uses
+// it is translated where it stands: an option of the agent, or of its request, is the setter
+// of the request that does the same, or of its client. Its result, Bytes, String or Struct,
+// is a function that sends the request and returns the three values of v2, so the code that
+// reads them stays as it was. The Parse step of v2 is dropped: v3 reports a URL it cannot
+// use when the request is sent.
+//
+// An agent is migrated only when every use of it is understood; otherwise it is left as it
+// is, and so is any other code of the client of v2, with a note above it, and the files that
+// hold such notes are named.
 func MigrateClientUsage(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		// Find all fiber import aliases used in this file
-		aliases := findFiberImportAliases(content)
-		if len(aliases) == 0 {
-			// Default to "fiber" if no import found (might be in another file)
-			aliases = []string{"fiber"}
+	var noted []string
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		out, note := migrateClientContent(content)
+		if note {
+			noted = append(noted, rel)
 		}
-
-		modified := false
-		updated := content
-
-		// Apply migrations for each alias
-		for _, alias := range aliases {
-			var changed bool
-			updated, changed = rewriteClientExamplesWithAlias(updated, alias)
-			modified = modified || changed
-			updated, changed = rewriteAcquireAgentBlocksWithAlias(updated, alias)
-			modified = modified || changed
-		}
-
-		if !modified {
-			return content
-		}
-
-		updated = rewriteClientErrorHandling(updated)
-		updated = removeUnusedFiberImport(updated)
-		return updated
+		return out
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate client usage: %w", err)
@@ -111,1230 +84,840 @@ func MigrateClientUsage(cmd *cobra.Command, cwd string, _, _ *semver.Version) er
 	}
 
 	cmd.Println("Migrating client usage")
+	if len(noted) > 0 {
+		cmd.Println("Client code left to migrate by hand, marked with a TODO note:")
+		for _, f := range noted {
+			cmd.Printf("  %s\n", f)
+		}
+	}
 	return nil
 }
 
-func rewriteAcquireAgentBlocksWithAlias(content, alias string) (string, bool) {
-	patterns := buildAliasPatterns(alias)
-	acquireAgentPattern := patterns["acquireAgent"]
-	releaseAgentPattern := patterns["releaseAgent"]
-
-	lines := strings.Split(content, "\n")
-	var out []string
-	changed := false
-	skipLines := make(map[int]bool)
-
-	// First pass: mark ReleaseAgent defer lines for removal
-	for i, line := range lines {
-		if releaseAgentPattern.MatchString(line) {
-			skipLines[i] = true
-		}
-	}
-
-	for i := 0; i < len(lines); i++ {
-		if skipLines[i] {
-			changed = true
-			continue
-		}
-
-		line := lines[i]
-		acquire := acquireAgentPattern.FindStringSubmatch(line)
-		if acquire == nil {
-			out = append(out, line)
-			continue
-		}
-
-		indent := acquire[1]
-		agentVar := acquire[2]
-
-		reqLine := -1
-		var reqMatch []string
-		for j := i + 1; j < len(lines); j++ {
-			if skipLines[j] {
-				continue
-			}
-			trimmed := strings.TrimSpace(lines[j])
-			if trimmed == "" || strings.HasPrefix(trimmed, "//") {
-				continue
-			}
-
-			if m := requestFromAgent.FindStringSubmatch(lines[j]); len(m) > 0 && m[3] == agentVar {
-				reqMatch = m
-				reqLine = j
-			}
-			break
-		}
-
-		if reqLine == -1 {
-			out = append(out, line)
-			continue
-		}
-
-		reqVar := reqMatch[2]
-		methodExpr := ""
-		uriExpr := ""
-		headers := make(map[string]string)
-		bodyExpr := ""
-		bodyIsString := false
-
-		j := reqLine + 1
-		for ; j < len(lines); j++ {
-			if skipLines[j] {
-				continue
-			}
-			l := lines[j]
-			if m := headerMethodPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == reqVar {
-				methodExpr = strings.TrimSpace(m[3])
-				continue
-			}
-			if m := headerSetPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == reqVar {
-				headers[strings.TrimSpace(m[3])] = strings.TrimSpace(m[4])
-				continue
-			}
-			if m := requestURIPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == reqVar {
-				uriExpr = strings.TrimSpace(m[3])
-				continue
-			}
-			if m := requestBodyPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == reqVar {
-				bodyExpr = strings.TrimSpace(m[4])
-				bodyIsString = m[3] == "SetBodyString"
-				continue
-			}
-			if parseCallPattern.MatchString(l) {
-				break
-			}
-		}
-
-		if j >= len(lines) || uriExpr == "" || methodExpr == "" {
-			out = append(out, line)
-			continue
-		}
-
-		parseStart := j
-		parseMatch := parseCallPattern.FindStringSubmatch(lines[parseStart])
-		if parseMatch == nil {
-			out = append(out, line)
-			continue
-		}
-		parseIndent := parseMatch[1]
-		parseBody := []string{}
-		braceDepth := 0
-		for j++; j < len(lines); j++ {
-			parseBody = append(parseBody, lines[j])
-			braceDepth += strings.Count(lines[j], "{")
-			braceDepth -= strings.Count(lines[j], "}")
-			if braceDepth < 0 {
-				break
-			}
-		}
-		if j >= len(lines) || len(parseBody) == 0 {
-			out = append(out, line)
-			continue
-		}
-		parseEnd := j
-
-		structStart := -1
-		preservedLines := []string{}
-		preservedIdx := []int{}
-		blankIdx := []int{}
-		blankAfterParse := false
-		for k := parseEnd + 1; k < len(lines); k++ {
-			if skipLines[k] {
-				continue
-			}
-
-			trimmed := strings.TrimSpace(lines[k])
-			if trimmed == "" {
-				blankAfterParse = true
-				blankIdx = append(blankIdx, k)
-				continue
-			}
-			if strings.HasPrefix(trimmed, "//") {
-				preservedLines = append(preservedLines, lines[k])
-				preservedIdx = append(preservedIdx, k)
-				continue
-			}
-
-			if strings.HasPrefix(trimmed, "var ") {
-				fields := strings.Fields(trimmed)
-				if len(fields) >= 2 {
-					name := fields[1]
-					if name == defaultErrName || name == "errs" {
-						continue
-					}
-				}
-
-				preservedLines = append(preservedLines, lines[k])
-				preservedIdx = append(preservedIdx, k)
-				continue
-			}
-
-			structStart = k
-			break
-		}
-
-		if structStart == -1 {
-			structStart = parseEnd
-		}
-
-		structMatch := structAssignPattern.FindStringSubmatch(lines[structStart])
-		bytesMatch := bytesAssignPattern.FindStringSubmatch(lines[structStart])
-		stringMatch := stringAssignPattern.FindStringSubmatch(lines[structStart])
-		parseOnly := len(structMatch) == 0 && len(bytesMatch) == 0 && len(stringMatch) == 0
-
-		addPreserved := func() {
-			if len(preservedLines) == 0 {
-				return
-			}
-			if blankAfterParse && parseOnly {
-				out = append(out, "")
-				for _, idx := range blankIdx {
-					skipLines[idx] = true
-				}
-				blankAfterParse = false
-			}
-
-			out = append(out, preservedLines...)
-			for _, idx := range preservedIdx {
-				skipLines[idx] = true
-			}
-		}
-
-		if len(preservedLines) == 0 && !parseOnly {
-			for _, idx := range blankIdx {
-				skipLines[idx] = true
-			}
-			blankAfterParse = false
-		}
-
-		if len(structMatch) == 0 && len(bytesMatch) == 0 && len(stringMatch) == 0 {
-			structStart = parseEnd
-		}
-
-		errName := chooseErrName(out, lines, i)
-		errBlockEnd := max(blockEndIndex(lines, structStart), structStart)
-		errsNeeded := identifierUsedAfter(lines[errBlockEnd+1:], "errs")
-		errsAlreadyDeclared := identifierDeclared(out, lines, i, "errs") || identifierDeclaredInLines(preservedLines, "errs")
-
-		out = append(out, fmt.Sprintf("%s%s := client.New()", indent, agentVar))
-		out = append(out, fmt.Sprintf("%s%s := %s.R()", indent, reqVar, agentVar))
-		if methodExpr != "" {
-			out = append(out, fmt.Sprintf("%s%s.SetMethod(%s)", indent, reqVar, methodLiteral(methodExpr)))
-		}
-		if uriExpr != "" {
-			out = append(out, fmt.Sprintf("%s%s.SetURL(%s)", indent, reqVar, uriExpr))
-		}
-
-		if len(headers) > 0 {
-			keys := make([]string, 0, len(headers))
-			for k := range headers {
-				keys = append(keys, k)
-			}
-			slices.Sort(keys)
-			for _, k := range keys {
-				out = append(out, fmt.Sprintf("%s%s.SetHeader(%s, %s)", indent, reqVar, k, headers[k]))
-			}
-		}
-
-		if bodyExpr != "" {
-			rawBody := bodyExpr
-			if bodyIsString {
-				rawBody = fmt.Sprintf("[]byte(%s)", bodyExpr)
-			}
-			out = append(out, fmt.Sprintf("%s%s.SetRawBody(%s)", indent, reqVar, rawBody))
-		}
-
-		switch {
-		case len(structMatch) > 0 && structMatch[5] == agentVar:
-			addPreserved()
-			errAssign := errAssignmentOperator(errName, out, lines, i, "resp")
-			statusVar := strings.TrimSpace(structMatch[2])
-			bodyVar := strings.TrimSpace(structMatch[3])
-			structTarget := strings.TrimSpace(structMatch[6])
-			statusDeclared := statusVar != "" && (identifierDeclaredInLines(preservedLines, statusVar) || identifierDeclared(out, lines, i, statusVar))
-			bodyDeclared := bodyVar != "" && (identifierDeclaredInLines(preservedLines, bodyVar) || identifierDeclared(out, lines, i, bodyVar))
-
-			structBody := []string{}
-			braceDepth = 0
-			for k := structStart + 1; k < len(lines); k++ {
-				structBody = append(structBody, lines[k])
-				braceDepth += strings.Count(lines[k], "{")
-				braceDepth -= strings.Count(lines[k], "}")
-				if braceDepth < 0 {
-					structStart = k
-					break
-				}
-			}
-			if len(structBody) == 0 {
-				out = append(out, line)
-				continue
-			}
-
-			respLine := fmt.Sprintf("%sresp, %s %s %s.Send()", indent, errName, errAssign, reqVar)
-
-			out = append(out, respLine)
-			out = append(out, fmt.Sprintf("%sif %s != nil {", parseIndent, errName))
-			out = append(out, replaceErrIdentifier(parseBody[:len(parseBody)-1], errName, false)...)
-			out = append(out, parseIndent+"}")
-			// Declare variables and assign only if err == nil to avoid nil pointer dereference
-			if statusVar != "" && !statusDeclared {
-				out = append(out, fmt.Sprintf("%svar %s int", indent, statusVar))
-			}
-			if bodyVar != "" && !bodyDeclared {
-				out = append(out, fmt.Sprintf("%svar %s []byte", indent, bodyVar))
-			}
-			out = append(out, fmt.Sprintf("%sif %s == nil {", indent, errName))
-			if statusVar != "" {
-				out = append(out, fmt.Sprintf("%s\t%s = resp.StatusCode()", indent, statusVar))
-			}
-			if bodyVar != "" {
-				out = append(out, fmt.Sprintf("%s\t%s = resp.Body()", indent, bodyVar))
-			}
-			out = append(out, fmt.Sprintf("%s\t%s = resp.JSON(%s)", indent, errName, structTarget))
-			out = append(out, indent+"}")
-			out = append(out, fmt.Sprintf("%sif %s != nil {", structMatch[1], errName))
-			out = append(out, replaceErrIdentifier(structBody[:len(structBody)-1], errName, true)...)
-			out = append(out, structMatch[1]+"}")
-			if errsNeeded && !errsAlreadyDeclared {
-				out = append(out, indent+"var errs []error")
-			}
-			if errsNeeded {
-				out = append(out, fmt.Sprintf("%sif %s != nil {", indent, errName))
-				out = append(out, fmt.Sprintf("%s\terrs = append(errs, %s)", indent, errName))
-				out = append(out, indent+"}")
-			}
-			if statusVar != "" && !hasBlankAssignment(lines, statusVar) && !identifierUsedAfter(lines[structStart+1:], statusVar) {
-				out = append(out, fmt.Sprintf("%s_ = %s", indent, statusVar))
-			}
-			if bodyVar != "" && !hasBlankAssignment(lines, bodyVar) && !identifierUsedAfter(lines[structStart+1:], bodyVar) {
-				out = append(out, fmt.Sprintf("%s_ = %s", indent, bodyVar))
-			}
-
-			i = structStart
-			changed = true
-			continue
-		case len(bytesMatch) > 0 && bytesMatch[5] == agentVar:
-			addPreserved()
-			errAssign := errAssignmentOperator(errName, out, lines, i, "resp")
-			statusVar := strings.TrimSpace(bytesMatch[2])
-			bodyVar := strings.TrimSpace(bytesMatch[3])
-			statusDeclared := statusVar != "" && (identifierDeclaredInLines(preservedLines, statusVar) || identifierDeclared(out, lines, i, statusVar))
-			bodyDeclared := bodyVar != "" && (identifierDeclaredInLines(preservedLines, bodyVar) || identifierDeclared(out, lines, i, bodyVar))
-
-			respLine := fmt.Sprintf("%sresp, %s %s %s.Send()", indent, errName, errAssign, reqVar)
-			out = append(out, respLine)
-			out = append(out, fmt.Sprintf("%sif %s != nil {", parseIndent, errName))
-			out = append(out, replaceErrIdentifier(parseBody[:len(parseBody)-1], errName, false)...)
-			out = append(out, parseIndent+"}")
-			// Declare variables and assign only if err == nil to avoid nil pointer dereference
-			if statusVar != "" && !statusDeclared {
-				out = append(out, fmt.Sprintf("%svar %s int", indent, statusVar))
-			}
-			if bodyVar != "" && !bodyDeclared {
-				out = append(out, fmt.Sprintf("%svar %s []byte", indent, bodyVar))
-			}
-			out = append(out, fmt.Sprintf("%sif %s == nil {", indent, errName))
-			out = append(out, fmt.Sprintf("%s\t%s = resp.StatusCode()", indent, statusVar))
-			out = append(out, fmt.Sprintf("%s\t%s = resp.Body()", indent, bodyVar))
-			out = append(out, indent+"}")
-			if errsNeeded && !errsAlreadyDeclared {
-				out = append(out, indent+"var errs []error")
-			}
-			if errsNeeded {
-				out = append(out, fmt.Sprintf("%sif %s != nil {", indent, errName))
-				out = append(out, fmt.Sprintf("%s\terrs = append(errs, %s)", indent, errName))
-				out = append(out, indent+"}")
-			}
-			if statusVar != "" && !hasBlankAssignment(lines, statusVar) && !identifierUsedAfter(lines[structStart+1:], statusVar) {
-				out = append(out, fmt.Sprintf("%s_ = %s", indent, statusVar))
-			}
-			if bodyVar != "" && !hasBlankAssignment(lines, bodyVar) && !identifierUsedAfter(lines[structStart+1:], bodyVar) {
-				out = append(out, fmt.Sprintf("%s_ = %s", indent, bodyVar))
-			}
-
-			i = structStart
-			changed = true
-			continue
-		case len(stringMatch) > 0 && stringMatch[5] == agentVar:
-			addPreserved()
-			errAssign := errAssignmentOperator(errName, out, lines, i, "resp")
-			statusVar := strings.TrimSpace(stringMatch[2])
-			bodyVar := strings.TrimSpace(stringMatch[3])
-			statusDeclared := statusVar != "" && (identifierDeclaredInLines(preservedLines, statusVar) || identifierDeclared(out, lines, i, statusVar))
-			bodyDeclared := bodyVar != "" && (identifierDeclaredInLines(preservedLines, bodyVar) || identifierDeclared(out, lines, i, bodyVar))
-
-			respLine := fmt.Sprintf("%sresp, %s %s %s.Send()", indent, errName, errAssign, reqVar)
-			out = append(out, respLine)
-			out = append(out, fmt.Sprintf("%sif %s != nil {", parseIndent, errName))
-			out = append(out, replaceErrIdentifier(parseBody[:len(parseBody)-1], errName, false)...)
-			out = append(out, parseIndent+"}")
-			// Declare variables and assign only if err == nil to avoid nil pointer dereference
-			if statusVar != "" && !statusDeclared {
-				out = append(out, fmt.Sprintf("%svar %s int", indent, statusVar))
-			}
-			if bodyVar != "" && !bodyDeclared {
-				out = append(out, fmt.Sprintf("%svar %s string", indent, bodyVar))
-			}
-			out = append(out, fmt.Sprintf("%sif %s == nil {", indent, errName))
-			out = append(out, fmt.Sprintf("%s\t%s = resp.StatusCode()", indent, statusVar))
-			out = append(out, fmt.Sprintf("%s\t%s = resp.String()", indent, bodyVar))
-			out = append(out, indent+"}")
-			if errsNeeded && !errsAlreadyDeclared {
-				out = append(out, indent+"var errs []error")
-			}
-			if errsNeeded {
-				out = append(out, fmt.Sprintf("%sif %s != nil {", indent, errName))
-				out = append(out, fmt.Sprintf("%s\terrs = append(errs, %s)", indent, errName))
-				out = append(out, indent+"}")
-			}
-			if statusVar != "" && !hasBlankAssignment(lines, statusVar) && !identifierUsedAfter(lines[structStart+1:], statusVar) {
-				out = append(out, fmt.Sprintf("%s_ = %s", indent, statusVar))
-			}
-			if bodyVar != "" && !hasBlankAssignment(lines, bodyVar) && !identifierUsedAfter(lines[structStart+1:], bodyVar) {
-				out = append(out, fmt.Sprintf("%s_ = %s", indent, bodyVar))
-			}
-
-			i = structStart
-			changed = true
-			continue
-		default:
-			if !parseOnly {
-				addPreserved()
-			}
-			errAssign := errAssignmentOperator(errName, out, lines, i)
-			respLine := fmt.Sprintf("%s_, %s %s %s.Send()", indent, errName, errAssign, reqVar)
-			out = append(out, respLine)
-			out = append(out, fmt.Sprintf("%sif %s != nil {", parseIndent, errName))
-			out = append(out, replaceErrIdentifier(parseBody[:len(parseBody)-1], errName, false)...)
-			out = append(out, parseIndent+"}")
-			if parseOnly {
-				addPreserved()
-			}
-
-			i = parseEnd
-			changed = true
-			continue
-		}
-	}
-
-	if changed {
-		content = ensureClientImport(strings.Join(out, "\n"))
-		return content, true
-	}
-
-	return strings.Join(out, "\n"), false
+// clientMigration is the migration of the client code of one file.
+type clientMigration struct {
+	src     *sourceEdits
+	parents map[ast.Node]ast.Node
+	fiber   string
+	client  string // the name the client package gets in the file
+	// the imports that new code needs
+	needClient, needBase64, needTLS, needStrings bool
 }
 
-func errAssignmentOperator(errName string, existing, original []string, idx int, newVars ...string) string {
-	errInScope := identifierDeclared(existing, original, idx, errName)
-	hasNewVar := false
-
-	for _, name := range newVars {
-		if name == "" || name == "_" {
-			continue
-		}
-
-		if identifierDeclared(existing, original, idx, name) {
-			continue
-		}
-
-		hasNewVar = true
-		break
+// migrateClientContent migrates the client code of content. It reports whether it left a
+// note for code it did not migrate.
+func migrateClientContent(content string) (string, bool) {
+	if !clientHint.MatchString(content) {
+		return content, false
 	}
-
-	if errInScope && !hasNewVar {
-		return "="
+	src, ok := parseForEditsResolved(content)
+	if !ok {
+		return content, false
 	}
+	fiber := src.importName(renameFiberPath)
+	if fiber == "" {
+		return content, false
+	}
+	m := &clientMigration{src: src, parents: src.parents(), fiber: fiber, client: clientPackageName(src)}
 
-	return ":="
+	handled := map[*ast.CallExpr]bool{}
+	for _, av := range m.agentVars() {
+		// The first run learns what the agent is given, which the second one needs: v3
+		// overrides an Accept header for a JSON body, and v2 sent a Content-Type of its own
+		// with a body that had none.
+		probe := &agentTx{m: m, av: av}
+		ok := probe.run()
+		tx := &agentTx{m: m, av: av, octetStream: probe.sawRawBody && !probe.sawContentType}
+		if ok && (!probe.sawJSON || !probe.sawAccept) && tx.run() {
+			src.edits = append(src.edits, tx.edits...)
+			tx.commitNotes()
+			m.needBase64 = m.needBase64 || tx.base64
+			m.needTLS = m.needTLS || tx.tls
+			m.needStrings = m.needStrings || tx.strs
+			m.needClient = true
+		}
+		handled[av.creation] = true
+	}
+	m.anonymousChains(handled)
+
+	out := src.apply()
+	if m.needClient {
+		if m.client == pkgClient {
+			out = addImport(out, clientV3Path)
+		} else {
+			out = addNamedImport(out, m.client, clientV3Path)
+		}
+	}
+	if m.needBase64 && src.importName(regexp.MustCompile(`^encoding/base64$`)) == "" {
+		out = addImport(out, "encoding/base64")
+	}
+	if m.needTLS && src.importName(cryptoTLSPath) == "" {
+		out = addImport(out, "crypto/tls")
+	}
+	if m.needStrings && src.importName(stringsPath) == "" {
+		out = addImport(out, pkgStrings)
+	}
+	return noteClientLeftovers(out)
 }
 
-func chooseErrName(existing, original []string, idx int) string {
-	if identifierDeclared(existing, original, idx, defaultErrName) {
-		return defaultErrName
-	}
-
-	if !futureErrConflictExists(original[idx:]) {
-		return defaultErrName
-	}
-
-	candidates := []string{"clientErr", "agentErr", "parseErr"}
-	for i := 0; ; i++ {
-		if i >= len(candidates) {
-			candidates = append(candidates, fmt.Sprintf("err%d", i-len(candidates)+1))
-		}
-
-		name := candidates[i]
-		if identifierDeclared(existing, original, idx, name) || identifierDeclaredInLines(original[idx:], name) {
-			continue
-		}
-
+// clientPackageName returns client, or fiberclient for a file that already has a name
+// client of its own, or the name the file gives the client package of v3.
+func clientPackageName(src *sourceEdits) string {
+	if name := src.importName(regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+/client$`)); name != "" {
 		return name
 	}
+	taken := false
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == pkgClient && id.Obj != nil {
+			taken = true
+		}
+		return !taken
+	})
+	for _, spec := range src.file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err == nil && ((spec.Name != nil && spec.Name.Name == pkgClient) || (spec.Name == nil && packageNameOf(path) == pkgClient)) {
+			taken = true
+		}
+	}
+	if taken {
+		return "fiberclient"
+	}
+	return pkgClient
 }
 
-func futureErrConflictExists(lines []string) bool {
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
-			continue
-		}
+// agentVar is a variable that holds an agent made by the function of v2's package.
+type agentVar struct {
+	ident    *ast.Ident
+	stmt     ast.Stmt
+	creation *ast.CallExpr // fiber.Get(url) or fiber.AcquireAgent()
+	rhs      ast.Expr      // the creation, with the options called on it
+}
 
-		if declaredInVarBlockLine(defaultErrName, trimmed) || declaredInVarBlockLine("errs", trimmed) {
+// agentVars returns the variables of the file that are given an agent where they are
+// declared.
+func (m *clientMigration) agentVars() []agentVar {
+	var vars []agentVar
+	ast.Inspect(m.src.file, func(n ast.Node) bool {
+		var ident *ast.Ident
+		var rhs ast.Expr
+		var stmt ast.Stmt
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if n.Tok != token.DEFINE || len(n.Lhs) != 1 || len(n.Rhs) != 1 {
+				return true
+			}
+			id, ok := n.Lhs[0].(*ast.Ident)
+			if !ok {
+				return true
+			}
+			ident, rhs, stmt = id, n.Rhs[0], n
+		case *ast.DeclStmt:
+			gd, ok := n.Decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR || len(gd.Specs) != 1 {
+				return true
+			}
+			vs, ok := gd.Specs[0].(*ast.ValueSpec)
+			if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 || vs.Type != nil {
+				return true
+			}
+			ident, rhs, stmt = vs.Names[0], vs.Values[0], n
+		default:
 			return true
 		}
-
-		if parseCallPattern.MatchString(trimmed) {
-			continue
-		}
-
-		if strings.HasPrefix(trimmed, "if ") || strings.HasPrefix(trimmed, "for ") || strings.HasPrefix(trimmed, "switch ") || strings.HasPrefix(trimmed, "else if ") {
-			continue
-		}
-
-		if agentBytesCallPattern.MatchString(trimmed) || agentStringCallPattern.MatchString(trimmed) || agentStructCallPattern.MatchString(trimmed) {
-			continue
-		}
-
-		if futureErrConflictPattern.MatchString(trimmed) || futureErrsConflictPattern.MatchString(trimmed) {
+		if ident.Name == "_" || ident.Obj == nil {
 			return true
 		}
-	}
-
-	return false
-}
-
-func replaceErrIdentifier(lines []string, errName string, replaceErrs bool) []string {
-	replaced := make([]string, len(lines))
-	errPattern := regexp.MustCompile(`\berr\b`)
-	errsPattern := regexp.MustCompile(`\berrs\b`)
-
-	for i, line := range lines {
-		updated := errPattern.ReplaceAllString(line, errName)
-		if replaceErrs {
-			replaced[i] = errsPattern.ReplaceAllString(updated, errName)
-			continue
-		}
-
-		replaced[i] = updated
-	}
-
-	return replaced
-}
-
-func hasBlankAssignment(lines []string, name string) bool {
-	if name == "" {
-		return false
-	}
-
-	pattern := regexp.MustCompile(fmt.Sprintf(`\b_\s*=\s*%s\b`, regexp.QuoteMeta(name)))
-
-	for _, line := range lines {
-		if pattern.MatchString(strings.TrimSpace(line)) {
+		root, elems := m.flatten(rhs)
+		creation, ok := root.(*ast.CallExpr)
+		if !ok || !m.isCreation(creation) || hasResult(elems) {
 			return true
 		}
-	}
-
-	return false
-}
-
-func identifierUsedAfter(lines []string, name string) bool {
-	if name == "" {
-		return false
-	}
-
-	pattern := regexp.MustCompile(fmt.Sprintf(`\b%s\b`, regexp.QuoteMeta(name)))
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
-			continue
-		}
-
-		if pattern.MatchString(trimmed) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func blockEndIndex(lines []string, start int) int {
-	depth := 0
-
-	for i := start + 1; i < len(lines); i++ {
-		depth += strings.Count(lines[i], "{")
-		depth -= strings.Count(lines[i], "}")
-		if depth < 0 {
-			return i
-		}
-	}
-
-	return len(lines) - 1
-}
-
-func identifierDeclared(existing, original []string, idx int, name string) bool {
-	if identifierDeclaredInLines(existing, name) {
+		vars = append(vars, agentVar{ident: ident, stmt: stmt, creation: creation, rhs: rhs})
 		return true
-	}
-
-	return identifierDeclaredInLines(original[:idx], name)
+	})
+	return vars
 }
 
-func identifierDeclaredInLines(lines []string, name string) bool {
-	if len(lines) == 0 {
+// isCreation reports whether call makes an agent: fiber.Get(url) and the functions of the
+// other methods, or fiber.AcquireAgent().
+func (m *clientMigration) isCreation(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
 		return false
 	}
-
-	shortPattern := regexp.MustCompile(fmt.Sprintf(`(^|[\s\(\),])%s\s*:=`, regexp.QuoteMeta(name)))
-	varPattern := regexp.MustCompile(fmt.Sprintf(`^var\s+%s\b`, regexp.QuoteMeta(name)))
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
-			continue
-		}
-
-		// Declarations inside control statement initializers (e.g.,
-		// "if err := ...") are scoped to that statement and should not be
-		// treated as function-scope declarations.
-		if strings.HasPrefix(trimmed, "if ") || strings.HasPrefix(trimmed, "for ") || strings.HasPrefix(trimmed, "switch ") || strings.HasPrefix(trimmed, "else if ") {
-			if declaredInVarBlockLine(name, trimmed) {
-				return true
-			}
-
-			if name == defaultErrName && declaredInVarBlockLine("errs", trimmed) {
-				return true
-			}
-
-			continue
-		}
-
-		if shortPattern.MatchString(trimmed) || varPattern.MatchString(trimmed) {
-			return true
-		}
-
-		if declaredInVarBlockLine(name, trimmed) {
-			return true
-		}
-
-		if name == defaultErrName && declaredInVarBlockLine("errs", trimmed) {
-			return true
-		}
+	if id, ok := sel.X.(*ast.Ident); !ok || id.Name != m.fiber || id.Obj != nil {
+		return false
 	}
-
-	return false
+	if _, ok := agentMethods[sel.Sel.Name]; ok {
+		return len(call.Args) == 1 && call.Ellipsis == token.NoPos
+	}
+	return sel.Sel.Name == "AcquireAgent" && len(call.Args) == 0
 }
 
-func declaredInVarBlockLine(name, trimmed string) bool {
-	fields := strings.Fields(trimmed)
-	if len(fields) < 2 {
-		return false
-	}
-	if fields[0] != name {
-		return false
-	}
+// chainElem is one call in a chain of calls on an agent or its request: a method of the
+// agent, such as Set, or of the request, such as Header.Set.
+type chainElem struct {
+	call *ast.CallExpr
+	name string
+}
 
-	for _, f := range fields[1:] {
-		if strings.Contains(f, ":=") || strings.Contains(f, "=") {
+// flatten splits a chain of method calls into its root and the calls on it, innermost
+// first. The field Header of a request is folded into the name of the call on it.
+func (m *clientMigration) flatten(e ast.Expr) (ast.Expr, []chainElem) {
+	var elems []chainElem
+	for {
+		call, ok := e.(*ast.CallExpr)
+		if !ok || m.isCreation(call) {
+			break
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		name := sel.Sel.Name
+		e = sel.X
+		if hdr, ok := e.(*ast.SelectorExpr); ok && hdr.Sel.Name == "Header" {
+			name = "Header." + name
+			e = hdr.X
+		}
+		elems = append([]chainElem{{call: call, name: name}}, elems...)
+	}
+	return e, elems
+}
+
+func hasResult(elems []chainElem) bool {
+	return slices.ContainsFunc(elems, func(e chainElem) bool { return isResult(e.name) })
+}
+
+// The results of an agent of v2.
+const (
+	resultBytes  = "Bytes"
+	resultString = "String" //nolint:usestdlibvars // the method of the agent, not a constant kind
+	resultStruct = "Struct"
+)
+
+func isResult(name string) bool {
+	return name == resultBytes || name == resultString || name == resultStruct
+}
+
+// agentTx is the migration of one agent variable: its edits are kept only if every use of
+// the agent is understood.
+type agentTx struct {
+	m     *clientMigration
+	notes map[ast.Node][]string // the notes to put above statements
+	cur   ast.Node              // the statement being migrated, for notes
+	av    agentVar
+	url   string // the URL last given to the request, for QueryString
+	edits []textEdit
+
+	results int
+	// what the agent is given: its options decide each other's migration
+	sawJSON, sawAccept, sawContentType, sawRawBody bool
+	// octetStream sets the Content-Type v2 sent with a body that had none
+	octetStream bool
+	base64      bool
+	tls         bool
+	strs        bool
+}
+
+func (tx *agentTx) note(text string) {
+	if tx.cur == nil {
+		return
+	}
+	if tx.notes == nil {
+		tx.notes = map[ast.Node][]string{}
+	}
+	if !slices.Contains(tx.notes[tx.cur], text) {
+		tx.notes[tx.cur] = append(tx.notes[tx.cur], text)
+	}
+}
+
+// commitNotes puts the notes of the transaction above their statements.
+func (tx *agentTx) commitNotes() {
+	for stmt, notes := range tx.notes {
+		for _, n := range notes {
+			tx.m.src.noteAbove(stmt, n)
+		}
+	}
+}
+
+func (tx *agentTx) replace(n ast.Node, text string) {
+	src := tx.m.src
+	tx.edits = append(tx.edits, textEdit{start: src.offset(n.Pos()), end: src.offset(n.End()), text: text})
+}
+
+// deleteStmt removes a statement, with its lines when it stands on lines of its own.
+func (tx *agentTx) deleteStmt(stmt ast.Stmt) {
+	src := tx.m.src
+	if start, end, ok := src.ownsLine(stmt); ok {
+		tx.edits = append(tx.edits, textEdit{start: start, end: end})
+		return
+	}
+	tx.replace(stmt, "")
+}
+
+// run migrates the agent and reports whether every use of it was understood.
+func (tx *agentTx) run() bool {
+	if !tx.creation() {
+		return false
+	}
+	for _, u := range tx.uses(tx.av.ident) {
+		if !tx.use(u) {
 			return false
 		}
 	}
+	return tx.results == 1
+}
 
+// uses returns the identifiers of the file that stand for the variable declared by id, but
+// the declaration, in the order they are written.
+func (tx *agentTx) uses(id *ast.Ident) []*ast.Ident {
+	var uses []*ast.Ident
+	ast.Inspect(tx.m.src.file, func(n ast.Node) bool {
+		if u, ok := n.(*ast.Ident); ok && u != id && u.Obj == id.Obj {
+			uses = append(uses, u)
+		}
+		return true
+	})
+	return uses
+}
+
+// creation turns the making of the agent into the making of a request.
+func (tx *agentTx) creation() bool {
+	tx.cur = tx.av.stmt
+	_, elems := tx.m.flatten(tx.av.rhs)
+	text, ok := tx.newRequest(tx.av.creation, elems)
+	if !ok {
+		return false
+	}
+	tx.replace(tx.av.rhs, text)
 	return true
 }
 
-func methodLiteral(expr string) string {
-	lower := strings.ToLower(expr)
-	switch {
-	case strings.Contains(lower, "methodget"):
-		return "\"GET\""
-	case strings.Contains(lower, "methodpost"):
-		return "\"POST\""
-	case strings.Contains(lower, "methodput"):
-		return "\"PUT\""
-	case strings.Contains(lower, "methodpatch"):
-		return "\"PATCH\""
-	case strings.Contains(lower, "methoddelete"):
-		return "\"DELETE\""
-	case strings.Contains(lower, "methodhead"):
-		return "\"HEAD\""
-	default:
-		return expr
+// newRequest returns the expression that makes the request of v3 for the creation of an
+// agent and the options called on it: the settings of the client first, then those of the
+// request.
+func (tx *agentTx) newRequest(creation *ast.CallExpr, elems []chainElem) (string, bool) {
+	var clientPart, requestPart strings.Builder
+	sel := creation.Fun.(*ast.SelectorExpr) //nolint:errcheck,forcetypeassert // isCreation checked it
+	if method, ok := agentMethods[sel.Sel.Name]; ok {
+		tx.url = tx.m.src.text(creation.Args[0])
+		fmt.Fprintf(&requestPart, ".SetMethod(%q).SetURL(%s)", method, tx.url)
 	}
-}
-
-func rewriteClientExamplesWithAlias(content, alias string) (string, bool) {
-	patterns := buildAliasPatterns(alias)
-
-	updated, changedSimple := rewriteSimpleAgentBlocksWithAlias(content, alias)
-	changed := changedSimple
-
-	for _, replace := range []struct {
-		pattern *regexp.Regexp
-		build   func(parts []string) (string, bool)
-	}{
-		{pattern: patterns["bytesWithBody"], build: buildBytesWithBodyReplacement},
-		{pattern: patterns["bytes"], build: buildBytesReplacement},
-		{pattern: patterns["stringWithBody"], build: buildStringWithBodyReplacement},
-		{pattern: patterns["string"], build: buildStringReplacement},
-		{pattern: patterns["structWithBody"], build: buildStructWithBodyReplacement},
-		{pattern: patterns["struct"], build: buildStructReplacement},
-	} {
-		updated = replace.pattern.ReplaceAllStringFunc(updated, func(match string) string {
-			parts := replace.pattern.FindStringSubmatch(match)
-			repl, ok := replace.build(parts)
-			if !ok {
-				return match
-			}
-			changed = true
-			return repl
-		})
-	}
-
-	if changed {
-		updated = ensureClientImport(updated)
-	}
-
-	return updated, changed
-}
-
-type simpleAgentConfig struct {
-	headers   map[string]headerValue
-	params    map[string]string
-	body      string
-	timeout   string
-	tlsConfig string
-	config    bool
-}
-
-type headerValue struct {
-	value string
-	raw   bool
-}
-
-func rewriteSimpleAgentBlocksWithAlias(content, alias string) (string, bool) {
-	patterns := buildAliasPatterns(alias)
-	simpleAgentPattern := patterns["simpleAgent"]
-
-	lines := strings.Split(content, "\n")
-	var out []string
-	changed := false
-
-	for i := 0; i < len(lines); i++ {
-		line := lines[i]
-		match := simpleAgentPattern.FindStringSubmatch(line)
-		if match == nil {
-			out = append(out, line)
-			continue
-		}
-
-		original := []string{line}
-		indent := match[1]
-		varName := match[2]
-		method := match[3]
-		urlExpr := strings.TrimSpace(match[4])
-		errName := chooseErrName(out, lines, i)
-
-		cfg := simpleAgentConfig{headers: map[string]headerValue{}, params: map[string]string{}}
-		callFound := false
-		failed := false
-		callIndex := i
-		var replacement []string
-
-		for j := i + 1; j < len(lines); j++ {
-			l := lines[j]
-			original = append(original, l)
-			if m := headerSetSimplePattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				key, ok := unquoteLiteral(strings.TrimSpace(m[3]))
-				if !ok {
-					failed = true
-					break
-				}
-				val, vok := unquoteLiteral(strings.TrimSpace(m[4]))
-				if !vok {
-					failed = true
-					break
-				}
-				cfg.headers[key] = headerValue{value: val}
-				cfg.config = true
-				continue
-			}
-			if m := queryStringPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				params, ok := parseQueryParams(strings.TrimSpace(m[3]))
-				if !ok {
-					failed = true
-					break
-				}
-				maps.Copy(cfg.params, params)
-				cfg.config = true
-				continue
-			}
-			if m := timeoutPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				cfg.timeout = strings.TrimSpace(m[3])
-				cfg.config = true
-				continue
-			}
-			if m := basicAuthPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				userExpr := strings.TrimSpace(m[3])
-				passExpr := strings.TrimSpace(m[4])
-				if user, ok := unquoteLiteral(userExpr); ok {
-					if pass, okp := unquoteLiteral(passExpr); okp {
-						cfg.headers["Authorization"] = headerValue{value: "Basic " + basicAuthLiteral(user, pass)}
-						cfg.config = true
-						continue
-					}
-				}
-
-				cfg.headers["Authorization"] = headerValue{value: "\"Basic \" + base64.StdEncoding.EncodeToString([]byte(" + userExpr + " + \":\" + " + passExpr + "))", raw: true}
-				cfg.config = true
-				continue
-			}
-			if m := tlsConfigPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				cfg.tlsConfig = strings.TrimSpace(m[3])
-				cfg.config = true
-				continue
-			}
-			if m := jsonBodyPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				cfg.body = strings.TrimSpace(m[3])
-				cfg.config = true
-				continue
-			}
-			if m := bodyPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				cfg.body = strings.TrimSpace(m[4])
-				cfg.config = true
-				continue
-			}
-			// Handle Debug() - not supported in v3, just skip (v3 uses hooks instead)
-			if m := debugPattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				continue
-			}
-			// Handle Reuse() - not needed in v3, just skip
-			if m := reusePattern.FindStringSubmatch(l); len(m) > 0 && m[2] == varName {
-				continue
-			}
-			if m := agentBytesCallPattern.FindStringSubmatch(l); len(m) > 0 && m[5] == varName {
-				replacement = buildSimpleAgentReplacement(indent, urlExpr, method, cfg, m[2], m[3], m[4], varName, "bytes", "", m[1], ":=", errName)
-				callFound = true
-				callIndex = j
-				break
-			}
-			if m := agentStringCallPattern.FindStringSubmatch(l); len(m) > 0 && m[5] == varName {
-				replacement = buildSimpleAgentReplacement(indent, urlExpr, method, cfg, m[2], m[3], m[4], varName, "string", "", m[1], ":=", errName)
-				callFound = true
-				callIndex = j
-				break
-			}
-			if m := agentStructCallPattern.FindStringSubmatch(l); len(m) > 0 && m[5] == varName {
-				replacement = buildSimpleAgentReplacement(indent, urlExpr, method, cfg, m[2], m[3], m[4], varName, "struct", strings.TrimSpace(m[6]), m[1], ":=", errName)
-				callFound = true
-				callIndex = j
-				break
-			}
-
-			failed = true
-			break
-		}
-
-		if !callFound || failed {
-			out = append(out, original...)
-			i = i + len(original) - 1
-			continue
-		}
-
-		out = append(out, replacement...)
-		changed = true
-		i = callIndex
-	}
-
-	return strings.Join(out, "\n"), changed
-}
-
-func buildSimpleAgentReplacement(indent, urlExpr, method string, cfg simpleAgentConfig, statusVar, bodyVar, assignOp, varName, callType, structTarget, callIndent, errAssign, errName string) []string {
-	config := buildSimpleConfig(cfg)
-	var lines []string
-
-	respLine := fmt.Sprintf("%s%s, %s %s client.%s(%s%s)", indent, varName, errName, errAssign, method, urlExpr, config)
-	lines = append(lines, respLine)
-
-	statusName := strings.TrimSpace(statusVar)
-	bodyName := strings.TrimSpace(bodyVar)
-	statusInit := fmt.Sprintf("%svar %s int", callIndent, statusName)
-	bodyInit := fmt.Sprintf("%svar %s []byte", callIndent, bodyName)
-	if callType == callTypeString {
-		bodyInit = fmt.Sprintf("%svar %s string", callIndent, bodyName)
-	}
-	if assignOp == "=" {
-		statusInit = fmt.Sprintf("%s%s = 0", callIndent, statusName)
-		if callType == callTypeString {
-			bodyInit = fmt.Sprintf("%s%s = \"\"", callIndent, bodyName)
-		} else {
-			bodyInit = fmt.Sprintf("%s%s = nil", callIndent, bodyName)
-		}
-	}
-	lines = append(lines, statusInit, bodyInit)
-	lines = append(lines, fmt.Sprintf("%sif %s == nil {", callIndent, errName))
-	status := fmt.Sprintf("%s\t%s = %s.StatusCode()", callIndent, strings.TrimSpace(statusVar), varName)
-	bodyCall := "Body()"
-	if callType == callTypeString {
-		bodyCall = "String()"
-	}
-	body := fmt.Sprintf("%s\t%s = %s.%s", callIndent, strings.TrimSpace(bodyVar), varName, bodyCall)
-	lines = append(lines, status, body)
-	if callType == "struct" {
-		lines = append(lines, fmt.Sprintf("%s\t%s = %s.JSON(%s)", callIndent, errName, varName, structTarget))
-	}
-	lines = append(lines, callIndent+"}")
-
-	return lines
-}
-
-func buildSimpleConfig(cfg simpleAgentConfig) string {
-	var fields []string
-	if len(cfg.headers) > 0 {
-		var keys []string
-		for k := range cfg.headers {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		var items []string
-		for _, k := range keys {
-			hv := cfg.headers[k]
-			if hv.raw {
-				items = append(items, fmt.Sprintf("%q: %s", k, hv.value))
-				continue
-			}
-
-			items = append(items, fmt.Sprintf("%q: %q", k, hv.value))
-		}
-		fields = append(fields, fmt.Sprintf("Header: map[string]string{%s}", strings.Join(items, ", ")))
-	}
-	if len(cfg.params) > 0 {
-		var keys []string
-		for k := range cfg.params {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		var items []string
-		for _, k := range keys {
-			items = append(items, fmt.Sprintf("%q: %q", k, cfg.params[k]))
-		}
-		fields = append(fields, fmt.Sprintf("Param: map[string]string{%s}", strings.Join(items, ", ")))
-	}
-	if cfg.body != "" {
-		fields = append(fields, "Body: "+cfg.body)
-	}
-	if cfg.timeout != "" {
-		fields = append(fields, "Timeout: "+cfg.timeout)
-	}
-	if cfg.tlsConfig != "" {
-		fields = append(fields, "TLSConfig: "+cfg.tlsConfig)
-	}
-
-	if len(fields) == 0 {
-		return ""
-	}
-
-	return fmt.Sprintf(", client.Config{%s}", strings.Join(fields, ", "))
-}
-
-func parseQueryParams(expr string) (map[string]string, bool) {
-	value, ok := unquoteLiteral(expr)
-	if !ok {
-		return nil, false
-	}
-	result := make(map[string]string)
-	for pair := range strings.SplitSeq(value, "&") {
-		if pair == "" {
-			continue
-		}
-		kv := strings.SplitN(pair, "=", 2)
-		if len(kv) != 2 {
-			return nil, false
-		}
-		result[kv[0]] = kv[1]
-	}
-	return result, true
-}
-
-func unquoteLiteral(expr string) (string, bool) {
-	val := strings.TrimSpace(expr)
-	if strings.HasPrefix(val, "\"") || strings.HasPrefix(val, "`") {
-		unquoted, err := strconv.Unquote(val)
-		if err != nil {
+	for _, e := range elems {
+		level, text, ok := tx.option(e)
+		if !ok {
 			return "", false
 		}
-		return unquoted, true
-	}
-	return val, false
-}
-
-func basicAuthLiteral(user, pass string) string {
-	return base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
-}
-
-func buildBytesWithBodyReplacement(parts []string) (string, bool) {
-	if len(parts) != 13 {
-		return "", false
-	}
-
-	indent, varInit, method, urlArg := parts[1], parts[2], parts[3], strings.TrimSpace(parts[4])
-	varBody, bodyArg, callIndent, statusVar, bodyVar, varBytes := parts[6], strings.TrimSpace(parts[8]), parts[9], parts[10], parts[11], parts[12]
-	if varInit != varBody || varInit != varBytes {
-		return "", false
-	}
-
-	return fmt.Sprintf("%s%s, err := client.%s(%s, client.Config{Body: %s})\n%svar %s int\n%svar %s []byte\n%sif err == nil {\n%s\t%s = %s.StatusCode()\n%s\t%s = %s.Body()\n%s}", indent, varInit, method, urlArg, bodyArg, callIndent, statusVar, callIndent, bodyVar, callIndent, callIndent, statusVar, varInit, callIndent, bodyVar, varInit, callIndent), true
-}
-
-func buildBytesReplacement(parts []string) (string, bool) {
-	if len(parts) != 9 {
-		return "", false
-	}
-
-	indent, varInit, method, urlArg := parts[1], parts[2], parts[3], strings.TrimSpace(parts[4])
-	callIndent, statusVar, bodyVar, varBytes := parts[5], parts[6], parts[7], parts[8]
-	if varInit != varBytes {
-		return "", false
-	}
-
-	return fmt.Sprintf("%s%s, err := client.%s(%s)\n%svar %s int\n%svar %s []byte\n%sif err == nil {\n%s\t%s = %s.StatusCode()\n%s\t%s = %s.Body()\n%s}", indent, varInit, method, urlArg, callIndent, statusVar, callIndent, bodyVar, callIndent, callIndent, statusVar, varInit, callIndent, bodyVar, varInit, callIndent), true
-}
-
-func buildStringWithBodyReplacement(parts []string) (string, bool) {
-	if len(parts) != 13 {
-		return "", false
-	}
-
-	indent, varInit, method, urlArg := parts[1], parts[2], parts[3], strings.TrimSpace(parts[4])
-	varBody, bodyArg, callIndent, statusVar, bodyVar, varBytes := parts[6], strings.TrimSpace(parts[8]), parts[9], parts[10], parts[11], parts[12]
-	if varInit != varBody || varInit != varBytes {
-		return "", false
-	}
-
-	return fmt.Sprintf("%s%s, err := client.%s(%s, client.Config{Body: %s})\n%svar %s int\n%svar %s string\n%sif err == nil {\n%s\t%s = %s.StatusCode()\n%s\t%s = %s.String()\n%s}", indent, varInit, method, urlArg, bodyArg, callIndent, statusVar, callIndent, bodyVar, callIndent, callIndent, statusVar, varInit, callIndent, bodyVar, varInit, callIndent), true
-}
-
-func buildStringReplacement(parts []string) (string, bool) {
-	if len(parts) != 9 {
-		return "", false
-	}
-
-	indent, varInit, method, urlArg := parts[1], parts[2], parts[3], strings.TrimSpace(parts[4])
-	callIndent, statusVar, bodyVar, varBytes := parts[5], parts[6], parts[7], parts[8]
-	if varInit != varBytes {
-		return "", false
-	}
-
-	return fmt.Sprintf("%s%s, err := client.%s(%s)\n%svar %s int\n%svar %s string\n%sif err == nil {\n%s\t%s = %s.StatusCode()\n%s\t%s = %s.String()\n%s}", indent, varInit, method, urlArg, callIndent, statusVar, callIndent, bodyVar, callIndent, callIndent, statusVar, varInit, callIndent, bodyVar, varInit, callIndent), true
-}
-
-func buildStructWithBodyReplacement(parts []string) (string, bool) {
-	if len(parts) != 14 {
-		return "", false
-	}
-
-	indent, varInit, method, urlArg := parts[1], parts[2], parts[3], strings.TrimSpace(parts[4])
-	varBody, bodyArg, callIndent, statusVar, bodyVar, varBytes, target := parts[6], strings.TrimSpace(parts[8]), parts[9], parts[10], parts[11], parts[12], strings.TrimSpace(parts[13])
-	if varInit != varBody || varInit != varBytes {
-		return "", false
-	}
-
-	return fmt.Sprintf("%s%s, err := client.%s(%s, client.Config{Body: %s})\n%svar %s int\n%svar %s []byte\n%sif err == nil {\n%s\t%s = %s.StatusCode()\n%s\t%s = %s.Body()\n%s\terr = %s.JSON(%s)\n%s}", indent, varInit, method, urlArg, bodyArg, callIndent, statusVar, callIndent, bodyVar, callIndent, callIndent, statusVar, varInit, callIndent, bodyVar, varInit, callIndent, varInit, target, callIndent), true
-}
-
-func buildStructReplacement(parts []string) (string, bool) {
-	if len(parts) != 10 {
-		return "", false
-	}
-
-	indent, varInit, method, urlArg := parts[1], parts[2], parts[3], strings.TrimSpace(parts[4])
-	callIndent, statusVar, bodyVar, varBytes, target := parts[5], parts[6], parts[7], parts[8], strings.TrimSpace(parts[9])
-	if varInit != varBytes {
-		return "", false
-	}
-
-	return fmt.Sprintf("%s%s, err := client.%s(%s)\n%svar %s int\n%svar %s []byte\n%sif err == nil {\n%s\t%s = %s.StatusCode()\n%s\t%s = %s.Body()\n%s\terr = %s.JSON(%s)\n%s}", indent, varInit, method, urlArg, callIndent, statusVar, callIndent, bodyVar, callIndent, callIndent, statusVar, varInit, callIndent, bodyVar, varInit, callIndent, varInit, target, callIndent), true
-}
-
-func ensureImport(content, pkg string) string {
-	importLiteral := fmt.Sprintf("%q", pkg)
-	if strings.Contains(content, importLiteral) {
-		return content
-	}
-
-	blockRegex := regexp.MustCompile(`(?m)^import \(([^)]*)\)`) // import block
-	if blockRegex.MatchString(content) {
-		return blockRegex.ReplaceAllStringFunc(content, func(m string) string {
-			return strings.Replace(m, ")", "\t"+importLiteral+"\n)", 1)
-		})
-	}
-
-	singleImport := regexp.MustCompile(`(?m)^import\s+\"([^\"]+)\"`)
-	if matches := singleImport.FindStringSubmatch(content); len(matches) == 2 {
-		existing := matches[1]
-		if existing == pkg {
-			return content
+		if level == levelClient {
+			clientPart.WriteString(text) //nolint:errcheck // strings.Builder.WriteString never fails
+		} else {
+			requestPart.WriteString(text) //nolint:errcheck // strings.Builder.WriteString never fails
 		}
-		return singleImport.ReplaceAllString(content, fmt.Sprintf("import (\n\t%q\n\t%q\n)", existing, pkg))
 	}
-
-	packageRegex := regexp.MustCompile(`(?m)^package\s+\w+`)
-	if match := packageRegex.FindString(content); match != "" {
-		return strings.Replace(content, match, match+"\n\nimport \""+pkg+"\"", 1)
-	}
-
-	return "import \"" + pkg + "\"\n" + content
+	return tx.m.client + ".New()" + clientPart.String() + ".R()" + requestPart.String(), true
 }
 
-func ensureClientImport(content string) string {
-	updated := ensureImport(content, "github.com/gofiber/fiber/v3/client")
-	if strings.Contains(updated, "base64.StdEncoding") {
-		updated = ensureImport(updated, "encoding/base64")
+// use migrates one use of the agent, or of a variable that holds its request.
+func (tx *agentTx) use(u *ast.Ident) bool {
+	m := tx.m
+	top, elems := tx.chainFrom(u)
+	parent := m.parents[top]
+
+	if len(elems) == 0 {
+		// fiber.ReleaseAgent(a), deferred or not.
+		call, ok := parent.(*ast.CallExpr)
+		if ok && len(call.Args) == 1 && call.Args[0] == top && isPkgSelector(call.Fun, m.fiber, "ReleaseAgent") {
+			tx.replace(call.Fun, m.client+".ReleaseRequest")
+			return true
+		}
+		// a.Name = "agent": the User-Agent the agent sent.
+		if sel, ok := parent.(*ast.SelectorExpr); ok && sel.X == top && sel.Sel.Name == "Name" {
+			assign, ok := m.parents[sel].(*ast.AssignStmt)
+			if ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 && assign.Lhs[0] == sel {
+				tx.replace(assign, u.Name+".SetUserAgent("+m.src.text(assign.Rhs[0])+")")
+				return true
+			}
+		}
+		return false
 	}
 
-	return updated
+	switch {
+	case elems[0].name == "Request" && len(elems[0].call.Args) == 0:
+		if len(elems) == 1 {
+			// req := a.Request(): req is the request too.
+			assign, ok := parent.(*ast.AssignStmt)
+			if !ok || assign.Tok != token.DEFINE || len(assign.Lhs) != 1 || assign.Rhs[0] != top {
+				return false
+			}
+			req, ok := assign.Lhs[0].(*ast.Ident)
+			if !ok || req.Obj == nil {
+				return false
+			}
+			tx.replace(top, u.Name)
+			for _, ru := range tx.uses(req) {
+				if !tx.use(ru) {
+					return false
+				}
+			}
+			return true
+		}
+		// a.Request().Header.Set(k, v) and the like.
+		return tx.statement(u.Name, elems[1:], top, parent)
+	case elems[len(elems)-1].name == "Parse" && len(elems) == 1:
+		return tx.parse(top, parent)
+	case isResult(elems[len(elems)-1].name):
+		return tx.result(u.Name, elems, top)
+	default:
+		return tx.statement(u.Name, elems, top, parent)
+	}
 }
 
-func rewriteClientErrorHandling(content string) string {
-	// Only rewrite when we see the legacy multi-error usage patterns. This avoids
-	// mutating unrelated identifiers such as custom "errs" slices.
-	baseLegacy := clientErrIfPattern.MatchString(content) || clientErrLenPattern.MatchString(content) || clientErrComparePattern.MatchString(content) || clientErrMapPattern.MatchString(content)
-	declaredErrs := clientErrsDeclPattern.MatchString(content)
-	if !baseLegacy {
-		// Declaration-only cases keep errs slices intact.
-		return content
+// chainFrom climbs from u through the calls made on it, and on what they return.
+func (tx *agentTx) chainFrom(u *ast.Ident) (ast.Expr, []chainElem) {
+	var top ast.Expr = u
+	for {
+		sel, ok := tx.m.parents[top].(*ast.SelectorExpr)
+		if !ok || sel.X != top {
+			break
+		}
+		next := ast.Node(sel)
+		if sel.Sel.Name == "Header" {
+			inner, ok := tx.m.parents[sel].(*ast.SelectorExpr)
+			if !ok || inner.X != sel {
+				break
+			}
+			next = inner
+		}
+		call, ok := tx.m.parents[next].(*ast.CallExpr)
+		if !ok || call.Fun != next {
+			break
+		}
+		top = call
 	}
+	_, elems := tx.m.flatten(top)
+	return top, elems
+}
 
-	hasLegacyErrs := baseLegacy || declaredErrs
-	if !hasLegacyErrs {
-		return content
+// statement migrates options called on the agent, or its request, in a statement of their
+// own.
+func (tx *agentTx) statement(base string, elems []chainElem, top ast.Expr, parent ast.Node) bool {
+	stmt, ok := parent.(*ast.ExprStmt)
+	if !ok {
+		return false
 	}
+	tx.cur = stmt
+	text, ok := tx.chain(base, elems)
+	if !ok {
+		return false
+	}
+	if text == base {
+		tx.deleteStmt(stmt)
+		return true
+	}
+	tx.replace(top, text)
+	return true
+}
 
-	updated := clientErrIfPattern.ReplaceAllString(content, "if err != nil {")
-	updated = clientErrLenPattern.ReplaceAllString(updated, "err != nil")
-	updated = clientErrComparePattern.ReplaceAllString(updated, "err != nil")
-	updated = clientErrMapPattern.ReplaceAllString(updated, `"err": err`)
-
-	errToken := regexp.MustCompile(`\berrs\b`)
-	lines := strings.Split(updated, "\n")
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "var errs") || strings.HasPrefix(trimmed, "errs") {
+// chain renders options called on a request held by base.
+func (tx *agentTx) chain(base string, elems []chainElem) (string, bool) {
+	var b strings.Builder
+	b.WriteString(base) //nolint:errcheck // strings.Builder.WriteString never fails
+	level := levelRequest
+	for _, e := range elems {
+		l, text, ok := tx.option(e)
+		if !ok {
+			return "", false
+		}
+		if text == "" {
 			continue
 		}
-
-		lines[i] = errToken.ReplaceAllString(line, "err")
+		switch {
+		case l == levelClient && level == levelRequest:
+			b.WriteString(".Client()") //nolint:errcheck // strings.Builder.WriteString never fails
+			level = levelClient
+		case l == levelRequest && level == levelClient:
+			return "", false
+		}
+		b.WriteString(text) //nolint:errcheck // strings.Builder.WriteString never fails
 	}
-
-	updated = strings.Join(lines, "\n")
-
-	return updated
+	return b.String(), true
 }
 
-// removeUnusedFiberImport removes unused fiber/v2 or fiber/v3 imports
-// when they are no longer needed after migration to the client package.
-// Handles: single-line imports, import blocks, and aliased imports.
-func removeUnusedFiberImport(content string) string {
-	// Extract all import aliases for fiber
-	aliases := findFiberImportAliases(content)
-	if len(aliases) == 0 {
-		// No fiber import found
-		return content
+// parse drops the Parse step of v2: on its own, assigned to _, or checked in an if.
+func (tx *agentTx) parse(top ast.Expr, parent ast.Node) bool {
+	switch p := parent.(type) {
+	case *ast.ExprStmt:
+		tx.deleteStmt(p)
+		return true
+	case *ast.AssignStmt:
+		if len(p.Lhs) != 1 || len(p.Rhs) != 1 || p.Rhs[0] != top {
+			return false
+		}
+		if id, ok := p.Lhs[0].(*ast.Ident); ok && id.Name == "_" {
+			if _, inIf := tx.m.parents[p].(*ast.IfStmt); !inIf {
+				tx.deleteStmt(p)
+				return true
+			}
+		}
+		// if err := a.Parse(); err != nil { ... }
+		if ifStmt, ok := tx.m.parents[p].(*ast.IfStmt); ok {
+			if ifStmt.Init != p || ifStmt.Else != nil {
+				return false
+			}
+			tx.deleteStmt(ifStmt)
+			return true
+		}
+		// err := a.Parse() followed by if err != nil { ... }, where err is used nowhere else.
+		return tx.parseThenCheck(p)
 	}
+	return false
+}
 
-	// Check if any alias is still used in the code (excluding imports)
-	importContent := extractImportSection(content)
-	contentWithoutImports := strings.Replace(content, importContent, "", 1)
-
-	for _, alias := range aliases {
-		// Check for usage like "alias." in code
-		usagePattern := regexp.MustCompile(`\b` + regexp.QuoteMeta(alias) + `\.`)
-		if usagePattern.MatchString(contentWithoutImports) {
-			return content
+// parseThenCheck drops err := a.Parse() and the if that checks err right behind it, when
+// err is used nowhere else.
+func (tx *agentTx) parseThenCheck(assign *ast.AssignStmt) bool {
+	errID, ok := assign.Lhs[0].(*ast.Ident)
+	if !ok || assign.Tok != token.DEFINE || errID.Obj == nil {
+		return false
+	}
+	block, ok := tx.m.parents[assign].(*ast.BlockStmt)
+	if !ok {
+		return false
+	}
+	i := slices.Index(block.List, ast.Stmt(assign))
+	if i < 0 || i+1 >= len(block.List) {
+		return false
+	}
+	ifStmt, ok := block.List[i+1].(*ast.IfStmt)
+	if !ok || ifStmt.Init != nil || ifStmt.Else != nil {
+		return false
+	}
+	cond, ok := ifStmt.Cond.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.NEQ {
+		return false
+	}
+	if x, ok := cond.X.(*ast.Ident); !ok || x.Obj != errID.Obj {
+		return false
+	}
+	if y, ok := cond.Y.(*ast.Ident); !ok || y.Name != identNil {
+		return false
+	}
+	for _, u := range tx.uses(errID) {
+		if u.Pos() < ifStmt.Pos() || u.End() > ifStmt.End() {
+			return false
 		}
 	}
-
-	// No alias is used, remove the fiber import
-	updated := removeFiberImportLine(content)
-	updated = cleanupEmptyImportBlock(updated)
-	return updated
+	tx.deleteStmt(assign)
+	tx.deleteStmt(ifStmt)
+	return true
 }
 
-// findFiberImportAliases finds all import aliases for fiber/v2 or fiber/v3
-// Returns slice of aliases (e.g., ["fiber"] for `import "..."` or ["f"] for `import f "..."`)
-func findFiberImportAliases(content string) []string {
-	var aliases []string
+// result replaces the call of Bytes, String or Struct by a function that sends the request
+// and returns the three values of v2.
+func (tx *agentTx) result(base string, elems []chainElem, top ast.Expr) bool {
+	tx.cur = noteTarget(tx.m.parents, top)
+	last := elems[len(elems)-1]
+	req, ok := tx.chain(base, elems[:len(elems)-1])
+	if !ok || strings.Contains(req, ".Client()") {
+		return false
+	}
+	text, ok := tx.m.sendFunc(req, last, top)
+	if !ok {
+		return false
+	}
+	tx.replace(top, text)
+	tx.results++
+	return true
+}
 
-	// Pattern for aliased import in block: `alias "github.com/gofiber/fiber/v3"`
-	aliasedBlockPattern := regexp.MustCompile(`(?m)^\s*(\w+)\s+"github\.com/gofiber/fiber/v[23]"\s*$`)
-	if matches := aliasedBlockPattern.FindAllStringSubmatch(content, -1); matches != nil {
-		for _, m := range matches {
-			aliases = append(aliases, m[1])
+// sendFunc returns the function, called in place, that sends the request req and returns
+// what the result call of v2 did.
+func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr) (string, bool) {
+	taken := identNames(top)
+	resp, errName := freshName("resp", taken), freshName("err", taken)
+	indent := m.src.lineIndent(top)
+	var b strings.Builder
+	line := func(depth int, format string, args ...any) {
+		fmt.Fprintf(&b, "%s%s%s\n", indent, strings.Repeat("\t", depth), fmt.Sprintf(format, args...))
+	}
+	switch last.name {
+	case resultBytes, resultString:
+		if len(last.call.Args) != 0 {
+			return "", false
+		}
+		typ, zero, value := "[]byte", "nil", fmt.Sprintf("append([]byte(nil), %s.Body()...)", resp)
+		if last.name == resultString {
+			typ, zero, value = "string", `""`, fmt.Sprintf("string(%s.Body())", resp)
+		}
+		fmt.Fprintf(&b, "func() (int, %s, []error) {\n", typ)
+		line(1, "%s, %s := %s.Send()", resp, errName, req)
+		line(1, "if %s != nil {", errName)
+		line(2, "return 0, %s, []error{%s}", zero, errName)
+		line(1, "}")
+		line(1, "defer %s.Close()", resp)
+		line(1, "return %s.StatusCode(), %s, nil", resp, value)
+	case resultStruct:
+		if len(last.call.Args) != 1 || last.call.Ellipsis != token.NoPos {
+			return "", false
+		}
+		body := freshName("body", taken)
+		b.WriteString("func() (int, []byte, []error) {\n") //nolint:errcheck // strings.Builder.WriteString never fails
+		line(1, "%s, %s := %s.Send()", resp, errName, req)
+		line(1, "if %s != nil {", errName)
+		line(2, "return 0, nil, []error{%s}", errName)
+		line(1, "}")
+		line(1, "defer %s.Close()", resp)
+		line(1, "%s := append([]byte(nil), %s.Body()...)", body, resp)
+		line(1, "if %s := %s.JSON(%s); %s != nil {", errName, resp, m.src.text(last.call.Args[0]), errName)
+		line(2, "return %s.StatusCode(), %s, []error{%s}", resp, body, errName)
+		line(1, "}")
+		line(1, "return %s.StatusCode(), %s, nil", resp, body)
+	default:
+		return "", false
+	}
+	b.WriteString(indent + "}()") //nolint:errcheck // strings.Builder.WriteString never fails
+	return b.String(), true
+}
+
+// option returns the setter of v3 that does what an option of v2 did: the level it is
+// called on, and its text, "" for an option that has nothing left to do.
+func (tx *agentTx) option(e chainElem) (int, string, bool) {
+	args := e.call.Args
+	if e.call.Ellipsis != token.NoPos {
+		return 0, "", false
+	}
+	text := func(i int) string { return tx.m.src.text(args[i]) }
+	n := len(args)
+	switch {
+	case (e.name == "Set" || e.name == "Header.Set") && n == 2:
+		return levelRequest, tx.header("SetHeader", args[0], text(1)), true
+	case (e.name == "Add" || e.name == "Header.Add") && n == 2:
+		return levelRequest, tx.header("AddHeader", args[0], text(1)), true
+	case e.name == "Header.SetContentType" || e.name == "ContentType":
+		tx.sawContentType = true
+		if n != 1 {
+			return 0, "", false
+		}
+		return levelRequest, `.SetHeader("Content-Type", ` + text(0) + ")", true
+	case (e.name == "UserAgent" || e.name == "Header.SetUserAgent") && n == 1:
+		return levelRequest, ".SetUserAgent(" + text(0) + ")", true
+	case (e.name == "Referer" || e.name == "Header.SetReferer") && n == 1:
+		return levelRequest, ".SetReferer(" + text(0) + ")", true
+	case (e.name == "Cookie" || e.name == "Header.SetCookie") && n == 2:
+		return levelRequest, ".SetCookie(" + text(0) + ", " + text(1) + ")", true
+	case e.name == "Cookies" && n > 0 && n%2 == 0:
+		var b strings.Builder
+		for i := 0; i < n; i += 2 {
+			b.WriteString(".SetCookie(" + text(i) + ", " + text(i+1) + ")") //nolint:errcheck // strings.Builder.WriteString never fails
+		}
+		return levelRequest, b.String(), true
+	case e.name == "Header.SetMethod" && n == 1:
+		return levelRequest, ".SetMethod(" + text(0) + ")", true
+	case e.name == "SetRequestURI" && n == 1:
+		tx.url = text(0)
+		return levelRequest, ".SetURL(" + text(0) + ")", true
+	case e.name == "QueryString" && n == 1 && tx.url != "":
+		return levelRequest, ".SetURL(" + tx.withQuery(args[0]) + ")", true
+	case e.name == "BasicAuth" && n == 2:
+		return levelRequest, `.SetHeader("Authorization", ` + tx.basicAuth(args[0], args[1]) + ")", true
+	case e.name == "Timeout" && n == 1:
+		tx.note(timeoutNote)
+		return levelRequest, ".SetTimeout(" + text(0) + ")", true
+	case e.name == "MaxRedirectsCount" && n == 1:
+		return levelRequest, ".SetMaxRedirects(" + text(0) + ")", true
+	case e.name == "JSON" && n == 1:
+		tx.sawJSON = true
+		tx.note(jsonAcceptNote)
+		return levelRequest, ".SetJSON(" + text(0) + ")", true
+	case e.name == "XML" && n == 1:
+		return levelRequest, ".SetXML(" + text(0) + ")", true
+	case (e.name == "Body" || e.name == "SetBody") && n == 1:
+		tx.sawRawBody = true
+		return levelRequest, ".SetRawBody(" + text(0) + ")" + tx.octetStreamHeader(), true
+	case (e.name == "BodyString" || e.name == "SetBodyString") && n == 1:
+		tx.sawRawBody = true
+		return levelRequest, ".SetRawBody([]byte(" + text(0) + "))" + tx.octetStreamHeader(), true
+	case e.name == "ConnectionClose" && n == 0:
+		return levelRequest, `.SetHeader("Connection", "close")`, true
+	case e.name == "Reuse" && n == 0:
+		return levelRequest, "", true
+	case e.name == "Debug" && n == 0:
+		return levelClient, ".Debug()", true
+	case e.name == "TLSConfig" && n == 1:
+		return levelClient, ".SetTLSConfig(" + text(0) + ")", true
+	case e.name == "InsecureSkipVerify" && n == 0:
+		tx.tls = true
+		return levelClient, ".SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true})", true
+	case e.name == "JSONEncoder" && n == 1:
+		return levelClient, ".SetJSONMarshal(" + text(0) + ")", true
+	case e.name == "JSONDecoder" && n == 1:
+		return levelClient, ".SetJSONUnmarshal(" + text(0) + ")", true
+	}
+	return 0, "", false
+}
+
+// header returns the setter of a header: v3 writes User-Agent and Referer from settings of
+// their own, over a header set by name.
+func (tx *agentTx) header(setter string, key ast.Expr, value string) string {
+	name := ""
+	switch k := key.(type) {
+	case *ast.BasicLit:
+		if s, err := strconv.Unquote(k.Value); err == nil {
+			name = strings.ToLower(s)
+		}
+	case *ast.SelectorExpr:
+		if isPkgSelector(k, tx.m.fiber, k.Sel.Name) {
+			name = strings.ToLower(strings.TrimPrefix(k.Sel.Name, "Header"))
 		}
 	}
-
-	// Pattern for non-aliased import in block: `"github.com/gofiber/fiber/v3"`
-	nonAliasedBlockPattern := regexp.MustCompile(`(?m)^\s*"github\.com/gofiber/fiber/v[23]"\s*$`)
-	if nonAliasedBlockPattern.MatchString(content) {
-		aliases = append(aliases, "fiber")
+	switch name {
+	case "user-agent", "useragent":
+		return ".SetUserAgent(" + value + ")"
+	case "referer":
+		return ".SetReferer(" + value + ")"
+	case "accept":
+		tx.sawAccept = true
+	case "content-type", "contenttype":
+		tx.sawContentType = true
 	}
-
-	// Pattern for single-line aliased import: `import alias "github.com/gofiber/fiber/v3"`
-	singleAliasedPattern := regexp.MustCompile(`(?m)^import\s+(\w+)\s+"github\.com/gofiber/fiber/v[23]"\s*$`)
-	if matches := singleAliasedPattern.FindAllStringSubmatch(content, -1); matches != nil {
-		for _, m := range matches {
-			aliases = append(aliases, m[1])
+	if _, isLit := key.(*ast.BasicLit); !isLit {
+		if _, isSel := key.(*ast.SelectorExpr); !isSel || name == "" {
+			// A header named by a variable may be either.
+			tx.sawAccept, tx.sawContentType = true, true
 		}
 	}
-
-	// Pattern for single-line non-aliased import: `import "github.com/gofiber/fiber/v3"`
-	singleNonAliasedPattern := regexp.MustCompile(`(?m)^import\s+"github\.com/gofiber/fiber/v[23]"\s*$`)
-	if singleNonAliasedPattern.MatchString(content) {
-		aliases = append(aliases, "fiber")
-	}
-
-	return aliases
+	return "." + setter + "(" + tx.m.src.text(key) + ", " + value + ")"
 }
 
-// removeFiberImportLine removes the fiber import line from content
-// Handles both single-line imports and imports within a block, with or without aliases
-func removeFiberImportLine(content string) string {
-	// Remove single-line import (with or without alias)
-	singleLinePattern := regexp.MustCompile(`(?m)^import\s+(\w+\s+)?"github\.com/gofiber/fiber/v[23]"\s*\n?`)
-	content = singleLinePattern.ReplaceAllString(content, "")
-
-	// Remove import line from block (with or without alias)
-	blockLinePattern := regexp.MustCompile(`(?m)^\s*(\w+\s+)?"github\.com/gofiber/fiber/v[23]"\s*\n?`)
-	content = blockLinePattern.ReplaceAllString(content, "")
-
-	return content
+// octetStreamHeader returns the setter of the Content-Type v2 sent with a body that set
+// none, which v3 leaves out.
+func (tx *agentTx) octetStreamHeader() string {
+	if !tx.octetStream {
+		return ""
+	}
+	return `.SetHeader("Content-Type", "application/octet-stream")`
 }
 
-// cleanupEmptyImportBlock removes empty import blocks like `import (\n)`
-func cleanupEmptyImportBlock(content string) string {
-	// Remove import blocks that only contain whitespace/newlines
-	emptyBlockPattern := regexp.MustCompile(`(?m)^import\s*\(\s*\)\s*\n?`)
-	content = emptyBlockPattern.ReplaceAllString(content, "")
-
-	// Remove import blocks with only whitespace between parentheses
-	emptyBlockWithWhitespace := regexp.MustCompile(`(?ms)^import\s*\(\s*\)\s*\n?`)
-	content = emptyBlockWithWhitespace.ReplaceAllString(content, "")
-
-	return content
+// withQuery returns the URL of the request with the query string of v2's QueryString,
+// which replaced the query of the URL.
+func (tx *agentTx) withQuery(query ast.Expr) string {
+	u, uerr := strconv.Unquote(tx.url)
+	q, qerr := strconv.Unquote(tx.m.src.text(query))
+	if uerr == nil && qerr == nil {
+		base, _, _ := strings.Cut(u, "?")
+		return strconv.Quote(base + "?" + q)
+	}
+	tx.strs = true
+	return fmt.Sprintf(`strings.SplitN(%s, "?", 2)[0] + "?" + %s`, tx.url, tx.m.src.text(query))
 }
 
-func extractImportSection(content string) string {
-	blockRegex := regexp.MustCompile(`(?ms)^import \([^)]*\)`)
-	if match := blockRegex.FindString(content); match != "" {
-		return match
+// basicAuth returns the value of the Authorization header v2's BasicAuth sent.
+func (tx *agentTx) basicAuth(user, pass ast.Expr) string {
+	u, uerr := unquoteBasicLit(user)
+	p, perr := unquoteBasicLit(pass)
+	if uerr == nil && perr == nil {
+		return strconv.Quote("Basic " + base64.StdEncoding.EncodeToString([]byte(u+":"+p)))
 	}
+	tx.base64 = true
+	return fmt.Sprintf(`"Basic "+base64.StdEncoding.EncodeToString([]byte(%s+":"+%s))`, tx.m.src.text(user), tx.m.src.text(pass))
+}
 
-	// Single-line import with optional alias
-	singleImport := regexp.MustCompile(`(?m)^import\s+(\w+\s+)?"[^"]+"\s*$`)
-	if match := singleImport.FindString(content); match != "" {
-		return match
+func unquoteBasicLit(e ast.Expr) (string, error) {
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", strconv.ErrSyntax
 	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", fmt.Errorf("unquote %s: %w", lit.Value, err)
+	}
+	return s, nil
+}
 
-	return ""
+// anonymousChains migrates a result asked of an agent made in the same expression, such as
+// fiber.Get(url).Bytes().
+func (m *clientMigration) anonymousChains(handled map[*ast.CallExpr]bool) {
+	ast.Inspect(m.src.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		root, elems := m.flatten(call)
+		creation, ok := root.(*ast.CallExpr)
+		if !ok || handled[creation] || !m.isCreation(creation) || len(elems) == 0 || !isResult(elems[len(elems)-1].name) {
+			return true
+		}
+		if hasResult(elems[:len(elems)-1]) {
+			return true
+		}
+		probe := &agentTx{m: m}
+		if _, ok := probe.newRequest(creation, elems[:len(elems)-1]); !ok || (probe.sawJSON && probe.sawAccept) {
+			return true
+		}
+		tx := &agentTx{m: m, cur: noteTarget(m.parents, call), octetStream: probe.sawRawBody && !probe.sawContentType}
+		req, ok := tx.newRequest(creation, elems[:len(elems)-1])
+		if !ok {
+			return true
+		}
+		text, ok := m.sendFunc(req, elems[len(elems)-1], call)
+		if !ok {
+			return true
+		}
+		m.src.replace(call, text)
+		tx.commitNotes()
+		m.needClient = true
+		m.needBase64 = m.needBase64 || tx.base64
+		m.needTLS = m.needTLS || tx.tls
+		m.needStrings = m.needStrings || tx.strs
+		handled[creation] = true
+		return false
+	})
+}
+
+// noteClientLeftovers puts a note above each statement or declaration of content that still
+// names the client of v2, and reports whether it put one.
+func noteClientLeftovers(content string) (string, bool) {
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content, false
+	}
+	fiber := src.importName(renameFiberPath)
+	if fiber == "" {
+		return content, false
+	}
+	parents := src.parents()
+	noted := map[ast.Node]bool{}
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok || !v2ClientIdents[sel.Sel.Name] || !isPkgSelector(sel, fiber, sel.Sel.Name) {
+			return true
+		}
+		if target := noteTarget(parents, sel); target != nil && !noted[target] {
+			noted[target] = true
+			src.noteAbove(target, clientNote)
+		}
+		return true
+	})
+	out := src.apply()
+	return out, out != content
+}
+
+// noteTarget returns the statement of a block, or the declaration of the file, that holds n.
+func noteTarget(parents map[ast.Node]ast.Node, n ast.Node) ast.Node {
+	for p := n; p != nil; p = parents[p] {
+		switch parents[p].(type) {
+		case *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
+			if _, ok := p.(ast.Stmt); ok {
+				return p
+			}
+		case *ast.File:
+			return p
+		}
+	}
+	return nil
+}
+
+// addNamedImport adds an import of path under name.
+func addNamedImport(content, name, path string) string {
+	return addImportSpec(content, name, path)
 }
