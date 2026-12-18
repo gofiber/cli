@@ -30,10 +30,10 @@ type localsValue struct {
 }
 
 var localsValues = []localsValue{
-	{mw: "requestid", field: fieldContextKey, def: "requestid", fn: "FromContext"},
+	{mw: mwRequestID, field: fieldContextKey, def: "requestid", fn: "FromContext"},
 	{mw: "keyauth", field: fieldContextKey, def: "token", fn: "TokenFromContext"},
-	{mw: "csrf", field: fieldContextKey, fn: "TokenFromContext"},
-	{mw: "csrf", field: "HandlerContextKey", def: "fiber.csrf.handler", fn: "HandlerFromContext", pointer: true},
+	{mw: mwCSRF, field: fieldContextKey, fn: "TokenFromContext"},
+	{mw: mwCSRF, field: "HandlerContextKey", def: "fiber.csrf.handler", fn: "HandlerFromContext", pointer: true},
 	{mw: "basicauth", field: "ContextUsername", def: "username", fn: "UsernameFromContext"},
 	{mw: "basicauth", field: "ContextPassword", def: "password"},
 	{mw: "session", field: fieldContextKey, dropOnly: true},

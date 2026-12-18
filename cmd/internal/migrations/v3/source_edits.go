@@ -409,3 +409,23 @@ func (s *sourceEdits) lineIndent(n ast.Node) string {
 	}
 	return s.content[start:end]
 }
+
+// configFields returns the index in lit of each field that its elements set.
+func configFields(lit *ast.CompositeLit) map[string]int {
+	fields := map[string]int{}
+	for i, e := range lit.Elts {
+		kv, ok := e.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		if key, ok := kv.Key.(*ast.Ident); ok {
+			fields[key.Name] = i
+		}
+	}
+	return fields
+}
+
+// fieldValue returns the value the element at i of lit sets.
+func fieldValue(lit *ast.CompositeLit, i int) ast.Expr {
+	return lit.Elts[i].(*ast.KeyValueExpr).Value //nolint:errcheck,forcetypeassert // configFields found it
+}
