@@ -218,3 +218,55 @@ func main() {
 	assert.Contains(t, content, "Expiration:")
 	assert.NotContains(t, content, "IdleTimeout:")
 }
+
+// The extractors of the csrf middleware of v2 are those of the extractors package in v3, and
+// v3 reports a missing token as ErrTokenNotFound, where v2 passed the error of its extractor,
+// and spells the errors of the referer otherwise.
+func Test_MigrateCSRFConfig_ExtractorsAndErrors(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"errors"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/csrf"
+)
+
+func register(app *fiber.App) {
+	app.Use(csrf.New(csrf.Config{
+		Extractor: csrf.CsrfFromHeader("X-Csrf-Token"),
+		ErrorHandler: func(c fiber.Ctx, err error) error {
+			if errors.Is(err, csrf.ErrMissingHeader) || errors.Is(err, csrf.ErrNoReferer) {
+				return c.SendStatus(fiber.StatusForbidden)
+			}
+			if errors.Is(err, csrf.ErrBadReferer) {
+				return c.SendStatus(fiber.StatusBadRequest)
+			}
+			return err
+		},
+	}))
+	app.Use(csrf.New(csrf.Config{Extractor: csrf.CsrfFromQuery("_csrf")}))
+	app.Use(csrf.New(csrf.Config{Extractor: csrf.CsrfFromCookie("token")}))
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateCSRFConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t\tExtractor: extractors.FromHeader(\"X-Csrf-Token\"),\n")
+	assert.Contains(t, content, "if errors.Is(err, csrf.ErrTokenNotFound) || errors.Is(err, csrf.ErrRefererNotFound) {")
+	assert.Contains(t, content, "\t\t\t// TODO: v3 reports a referer it cannot parse as ErrRefererInvalid and one of another host as ErrRefererNoMatch, where v2 reported both as ErrBadReferer\n"+
+		"\t\t\tif errors.Is(err, csrf.ErrRefererNoMatch) {\n")
+	assert.Contains(t, content, `app.Use(csrf.New(csrf.Config{Extractor: extractors.FromQuery("_csrf")}))`)
+	assert.Contains(t, content, "\t// TODO: v3 refuses an Extractor that reads the cookie of the CSRF token itself\n"+
+		"\tapp.Use(csrf.New(csrf.Config{Extractor: extractors.FromCookie(\"token\")}))\n")
+	assert.Contains(t, content, `"github.com/gofiber/fiber/v3/extractors"`)
+
+	require.NoError(t, v3.MigrateCSRFConfig(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
