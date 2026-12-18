@@ -14,6 +14,7 @@ import (
 const (
 	funcNew        = "New"
 	funcGet        = "Get"
+	funcDelete     = "Delete"
 	methodSendFile = "SendFile"
 )
 

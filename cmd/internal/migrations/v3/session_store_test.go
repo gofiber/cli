@@ -56,3 +56,53 @@ func main() {
 	assert.Contains(t, content, "app.Use(session.New())")
 	assert.Contains(t, buf.String(), "Migrating session store")
 }
+
+// The Store of v3 takes a context in Delete and Reset, and the Session of v3 calls SetExpiry
+// SetIdleTimeout. A handler passes its Ctx, which is a context in v3; other code passes
+// context.Background().
+func Test_MigrateSessionStore_ContextArgs(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/session"
+)
+
+var store = session.New()
+
+func register(app *fiber.App) {
+	app.Get("/", func(c fiber.Ctx) error {
+		sess, err := store.Get(c)
+		if err != nil {
+			return err
+		}
+		sess.SetExpiry(time.Hour)
+		return store.Delete(c.Query("id"))
+	})
+}
+
+func resetAll(s *session.Store) error {
+	return s.Reset()
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateSessionStore(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "var store = session.NewStore()")
+	assert.Contains(t, content, "\t\tsess.SetIdleTimeout(time.Hour)\n")
+	assert.Contains(t, content, "\t\treturn store.Delete(c, c.Query(\"id\"))\n")
+	assert.Contains(t, content, "\treturn s.Reset(context.Background())\n")
+	assert.Contains(t, content, "\t\"context\"\n")
+	assert.Contains(t, buf.String(), "Migrating session store")
+
+	require.NoError(t, v3.MigrateSessionStore(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}

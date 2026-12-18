@@ -33,7 +33,7 @@ var (
 
 	// agentMethods are the functions of v2's package that made an agent for one method.
 	agentMethods = map[string]string{
-		funcGet: "GET", "Head": "HEAD", "Post": "POST", "Put": "PUT", "Patch": "PATCH", "Delete": "DELETE",
+		funcGet: "GET", "Head": "HEAD", "Post": "POST", "Put": "PUT", "Patch": "PATCH", funcDelete: "DELETE",
 	}
 
 	// v2ClientIdents are the names of the client of v2 in the package of Fiber, which v3
@@ -43,7 +43,7 @@ var (
 		"RetryIfFunc": true, "AcquireAgent": true, "ReleaseAgent": true, "AcquireClient": true,
 		"ReleaseClient": true, "AcquireArgs": true, "ReleaseArgs": true, "AcquireFormFile": true,
 		"ReleaseFormFile": true, "AcquireResponse": true, "ReleaseResponse": true,
-		funcGet: true, "Head": true, "Post": true, "Put": true, "Patch": true, "Delete": true,
+		funcGet: true, "Head": true, "Post": true, "Put": true, "Patch": true, funcDelete: true,
 	}
 )
 
