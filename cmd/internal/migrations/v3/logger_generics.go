@@ -50,6 +50,8 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		aliasPattern := strings.Join(aliases, "|")
 		reAllLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.AllLogger([^\\w\\[]|$)", aliasPattern))
 		reConfigurableLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.ConfigurableLogger([^\\w\\[]|$)", aliasPattern))
+		// v3 has no ControlLogger: SetLevel and SetOutput are in its ConfigurableLogger
+		reControlLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.ControlLogger([^\\w\\[]|$)", aliasPattern))
 		reDefaultLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.DefaultLogger\\(\\)", aliasPattern))
 		reSetLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.SetLogger\\(", aliasPattern))
 		reLoggerToWriter := regexp.MustCompile(fmt.Sprintf("(%s)\\.LoggerToWriter\\(", aliasPattern))
@@ -68,6 +70,7 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		replacements := []replacement{
 			{reAllLogger, "%s.AllLogger[%s]%s", 3},
 			{reConfigurableLogger, "%s.ConfigurableLogger[%s]%s", 3},
+			{reControlLogger, "%s.ConfigurableLogger[%s]%s", 3},
 			{reDefaultLogger, "%s.DefaultLogger[%s]()", 2},
 			{reSetLogger, "%s.SetLogger[%s](", 2},
 			{reLoggerToWriter, "%s.LoggerToWriter[%s](", 2},
