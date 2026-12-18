@@ -94,6 +94,7 @@ var Migrations = []Migration{
 			v3migrations.MigrateBasicauthStorePassword,
 			v3migrations.MigrateReqHeaderParser,
 			v3migrations.MigrateRenamedIdentifiers,
+			v3migrations.MigrateDefaultNotes,
 			MigrateGoVersionForTarget,
 		},
 	},
