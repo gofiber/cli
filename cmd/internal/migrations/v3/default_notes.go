@@ -50,6 +50,10 @@ var defaultNotes = []defaultNote{
 			`where v2 logged "${time} | ${status} | ${latency} | ${ip} | ${method} | ${path} | ${error}": set Format to keep it`,
 	},
 	{
+		mw: "envvar", fn: funcNew, fields: []string{"ExportVars"},
+		note: "// TODO: v3 exports only the variables of ExportVars, where v2 exported every variable: set ExportVars to keep them",
+	},
+	{
 		mw: mwRequestID, fn: funcNew, fields: []string{"Generator"},
 		note: "// TODO: v3 makes a request ID with utils.SecureToken by default, where v2 made a UUID: set Generator to keep UUIDs",
 	},
