@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,28 +54,79 @@ var filterConfigs = map[string]filterConfig{
 const fieldFilter = "Filter"
 
 // migrateLegacyModuleImports moves the imports of the standalone modules of the v2 era to
-// their packages in v3.
+// their packages in v3. A file that imports the package of v3 already keeps that import: the
+// code that names the module takes its name.
 func migrateLegacyModuleImports(content string) string {
 	if !strings.Contains(content, "github.com/gofiber/") {
 		return content
 	}
-	src, ok := parseForEdits(content)
+	src, ok := parseForEditsResolved(content)
 	if !ok {
 		return content
 	}
+	// the names the file gives the packages of v3, at any major version of Fiber
+	names := map[string]string{}
+	for _, spec := range src.file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		path = fiberMajorRe.ReplaceAllString(path, "github.com/gofiber/fiber/v3/")
+		name := packageNameOf(path)
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		if name != "_" && name != "." {
+			names[path] = name
+		}
+	}
+
+	renames := map[string]string{}
 	for _, spec := range src.file.Imports {
 		path, err := strconv.Unquote(spec.Path.Value)
 		if err != nil {
 			continue
 		}
 		for _, m := range legacyModules {
-			if path == m.path {
-				src.replace(spec.Path, strconv.Quote(m.target))
+			if path != m.path {
+				continue
 			}
+			existing, ok := names[m.target]
+			if !ok {
+				src.replace(spec.Path, strconv.Quote(m.target))
+				continue
+			}
+			legacy := packageNameOf(m.path)
+			if spec.Name != nil {
+				legacy = spec.Name.Name
+			}
+			if start, end, own := src.ownsLine(spec); own {
+				src.edits = append(src.edits, textEdit{start: start, end: end})
+			} else {
+				src.replace(spec, "")
+			}
+			renames[legacy] = existing
 		}
+	}
+	if len(renames) > 0 {
+		ast.Inspect(src.file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if x, ok := sel.X.(*ast.Ident); ok && x.Obj == nil {
+				if to, ok := renames[x.Name]; ok {
+					src.replace(x, to)
+				}
+			}
+			return true
+		})
 	}
 	return src.apply()
 }
+
+// fiberMajorRe matches the root of the import path of Fiber at any major version.
+var fiberMajorRe = regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+/`)
 
 // migrateFilterFields turns the Filter of a config of filterConfigs into Next, negated for a
 // Filter that said when to run the middleware.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -718,4 +719,38 @@ var _ = jwtware.New(jwtware.Config{
 	content := readFile(t, file)
 	assert.Contains(t, content, "\tNext:       skip,\n")
 	assert.NotContains(t, content, "Filter")
+}
+
+// A file that imports a middleware of Fiber and the standalone module of the same middleware
+// keeps one import: the code of the module takes the name of the import of Fiber, so that the
+// migrations of its configs find them all.
+func Test_MigrateContribPackages_LegacyModuleImportedTwice(t *testing.T) {
+	dir := t.TempDir()
+
+	restore := v3.SetContribV3VersionFetcher(func(string) (string, error) { return "v1.0.0", nil })
+	t.Cleanup(restore)
+
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/keyauth"
+	legacy "github.com/gofiber/keyauth/v2"
+)
+
+func register(app *fiber.App) {
+	app.Use(keyauth.New(keyauth.Config{KeyLookup: "query:key"}))
+	app.Use(legacy.New(legacy.Config{KeyLookup: "header:X-API-Key"}))
+	_ = legacy.ErrMissingOrMalformedAPIKey
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateContribPackages(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.NotContains(t, content, "legacy")
+	assert.Equal(t, 1, strings.Count(content, `"github.com/gofiber/fiber/v3/middleware/keyauth"`))
+	assert.Contains(t, content, `app.Use(keyauth.New(keyauth.Config{KeyLookup: "header:X-API-Key"}))`)
+	assert.Contains(t, content, "_ = keyauth.ErrMissingOrMalformedAPIKey")
 }
