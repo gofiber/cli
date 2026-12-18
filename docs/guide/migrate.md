@@ -21,7 +21,7 @@ fiber migrate --to 3.0.0
 - `--hash` – Commit hash for the Fiber version when migrating to a pseudo version
 - `--third-party` – Refresh third-party modules like `contrib`, `storage`, or `template`. Provide a comma-separated list (e.g. `--third-party=contrib,storage`) and append `@<commit>` to pin to a specific commit
 - `-f`, `--force` – Force migration even if already on the target version
-- `-s`, `--skip_go_mod` – Skip running `go mod tidy`, `go mod download`, and `go mod vendor`
+- `-s`, `--skip_go_mod` – Skip running `go mod tidy`, `go mod download`, and `go mod vendor`. Without it, `go mod vendor` runs only in modules that already have a `vendor` directory
 - `-v`, `--verbose` – Enable verbose output during migration
 - `--include` – Comma-separated list of files to include in the migration. Supports glob and regex patterns
 - `--exclude` – Comma-separated list of files to exclude from the migration. Supports glob and regex patterns

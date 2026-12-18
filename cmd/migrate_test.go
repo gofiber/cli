@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Masterminds/semver/v3"
@@ -346,6 +347,33 @@ require github.com/gofiber/fiber/v2 v2.0.0`
 	assert.Error(t, cmdinternal.RunGoMod(dir))
 }
 
+// A module that does not vendor its dependencies is not given a vendor directory:
+// go mod vendor runs only where one already exists.
+func Test_RunGoMod_VendorsOnlyVendoredModules(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
+		[]byte("module example\n\nrequire github.com/gofiber/fiber/v2 v2.0.0\n"), 0o600))
+
+	origExec := cmdinternal.ExecCommand
+	var run []string
+	cmdinternal.ExecCommand = func(name string, args ...string) *exec.Cmd {
+		run = append(run, strings.Join(append([]string{name}, args...), " "))
+		cs := append([]string{"-test.run=TestHelperProcess", "--", name}, args...)
+		cmd := exec.CommandContext(context.Background(), os.Args[0], cs...) // #nosec G204 -- safe for test
+		cmd.Env = []string{"GO_WANT_HELPER_PROCESS=1"}
+		return cmd
+	}
+	defer func() { cmdinternal.ExecCommand = origExec }()
+
+	require.NoError(t, cmdinternal.RunGoMod(dir))
+	assert.Equal(t, []string{"go mod tidy", "go mod download"}, run)
+
+	run = nil
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "vendor"), 0o750))
+	require.NoError(t, cmdinternal.RunGoMod(dir))
+	assert.Equal(t, []string{"go mod tidy", "go mod download", "go mod vendor"}, run)
+}
+
 func Test_Migrate_ForceAndSkip(t *testing.T) {
 	dir := t.TempDir()
 	gomod := `module example
@@ -394,7 +422,9 @@ require github.com/gofiber/fiber/v3 v3.0.0
 		require.NoError(t, err)
 		assert.Contains(t, out, "Migration from Fiber 2.0.0 to 3.0.0")
 		assert.NotContains(t, out, "Migrating Go packages")
-		assert.Len(t, cmds, 6)
+		// go mod tidy and download, before and after the dependencies are moved; the
+		// project has no vendor directory, so go mod vendor does not run.
+		assert.Len(t, cmds, 4)
 	})
 
 	t.Run("force skip go mod", func(t *testing.T) {
