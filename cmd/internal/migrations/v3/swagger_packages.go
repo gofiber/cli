@@ -29,7 +29,7 @@ const (
 	goModFileName       = "go.mod"
 )
 
-func MigrateSwaggerPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
+func MigrateSwaggerPackages(cmd *cobra.Command, cwd string, _, target *semver.Version) error {
 	changedImports, err := internal.ChangeFileContent(cwd, func(content string) string {
 		updated, changed := rewriteSwaggerImports(content)
 		if changed {
@@ -41,7 +41,7 @@ func MigrateSwaggerPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 		return fmt.Errorf("failed to migrate swagger imports: %w", err)
 	}
 
-	modChanged, err := migrateSwaggerModules(cwd)
+	modChanged, err := migrateSwaggerModules(cwd, target)
 	if err != nil {
 		return err
 	}
@@ -54,7 +54,7 @@ func MigrateSwaggerPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 	return nil
 }
 
-func migrateSwaggerModules(cwd string) (bool, error) {
+func migrateSwaggerModules(cwd string, target *semver.Version) (bool, error) {
 	modChanged := false
 	var swaggoVersion, swaggerUIVersion string
 
@@ -90,13 +90,13 @@ func migrateSwaggerModules(cwd string) (bool, error) {
 		}
 
 		if needsSwaggerUI && swaggerUIVersion == "" {
-			swaggerUIVersion, err = contribV3Version("swaggerui")
+			swaggerUIVersion, err = contribV3Version("swaggerui", target)
 			if err != nil {
 				return fmt.Errorf("fetch swaggerui version: %w", err)
 			}
 		}
 		if needsSwaggo && swaggoVersion == "" {
-			swaggoVersion, err = contribV3Version("swaggo")
+			swaggoVersion, err = contribV3Version("swaggo", target)
 			if err != nil {
 				return fmt.Errorf("fetch swaggo version: %w", err)
 			}

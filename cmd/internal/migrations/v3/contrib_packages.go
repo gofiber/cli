@@ -27,7 +27,7 @@ const (
 
 // MigrateContribPackages updates imports and module requirements that reference
 // github.com/gofiber/contrib to use the v3 module path.
-func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
+func MigrateContribPackages(cmd *cobra.Command, cwd string, _, target *semver.Version) error {
 	changedImports, err := internal.ChangeFileContent(cwd, func(content string) string {
 		content = keepContribPackageNames(content)
 		content = contribImportRe.ReplaceAllStringFunc(content, func(match string) string {
@@ -90,7 +90,7 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 			}
 			rest = internal.NormalizeContribModule(rest)
 
-			version, err := contribV3Version(rest)
+			version, err := contribV3Version(rest, target)
 			if err != nil {
 				return fmt.Errorf("fetch contrib %s version: %w", rest, err)
 			}
@@ -100,7 +100,7 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 
 		// the standalone jwt module of the v2 era moved to contrib
 		for _, legacy := range legacyJWT {
-			version, err := contribV3Version(contribJWT)
+			version, err := contribV3Version(contribJWT, target)
 			if err != nil {
 				return fmt.Errorf("fetch contrib jwt version: %w", err)
 			}
@@ -110,7 +110,7 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 
 		// the standalone websocket module of the v2 era moved to contrib
 		for _, legacy := range legacyMods {
-			version, err := contribV3Version(legacy.contrib)
+			version, err := contribV3Version(legacy.contrib, target)
 			if err != nil {
 				return fmt.Errorf("fetch contrib %s version: %w", legacy.contrib, err)
 			}
