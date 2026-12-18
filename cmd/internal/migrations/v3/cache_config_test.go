@@ -95,3 +95,44 @@ var _ = cache.New(cache.Config{
 
 	assert.Equal(t, first, second)
 }
+
+// A config with a function literal in it is a config too: the regular expression of the
+// migration found only a config without nested braces.
+func Test_MigrateCacheConfig_NestedConfig(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/cache"
+)
+
+func register(app *fiber.App, store fiber.Storage) {
+	app.Use(cache.New(cache.Config{
+		Next: func(c fiber.Ctx) bool {
+			return c.Query("noCache") == "true"
+		},
+		Expiration:   30 * time.Minute,
+		CacheControl: true,
+		Store:        store,
+		Key: func(c fiber.Ctx) string {
+			return c.Path()
+		},
+	}))
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateCacheConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t\tDisableCacheControl: false,\n")
+	assert.Contains(t, content, "\t\tStorage:             store,\n")
+	assert.Contains(t, content, "\t\tKeyGenerator: func(c fiber.Ctx) string {\n")
+	assert.NotContains(t, content, "CacheControl: true")
+}
