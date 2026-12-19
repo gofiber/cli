@@ -5,6 +5,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -13,6 +15,7 @@ import (
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/modfile"
 
 	"github.com/gofiber/cli/cmd/internal"
 )
@@ -21,7 +24,7 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 	fiberImport := regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+/log$`)
 	reLoggerType := regexp.MustCompile(`(?m)^func\s+(?:\(\w+\s+\*?\w+\)\s+)?Logger\(\)\s*(\*?\w+(?:\.\w+)*)\s*{`)
 
-	members, err := loggerMembers(cwd)
+	idx, err := loggerMembers(cwd)
 	if err != nil {
 		return err
 	}
@@ -99,9 +102,9 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 			})
 		}
 		membersOf := func(pkg, typ string) typeMembers {
-			return members[packageKey(filepath.Dir(rel), pkg)][typ]
+			return idx.members[packageKey(filepath.Dir(rel), pkg)][typ]
 		}
-		return wrapLoggers(migrateCustomLoggers(content, membersOf), membersOf)
+		return wrapLoggers(migrateCustomLoggers(content, membersOf), idx, filepath.Dir(rel))
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate logger generics: %w", err)
@@ -216,14 +219,52 @@ func loggerAdapter(typ string) string {
 	return typ + "V3"
 }
 
+// loggerAdapterNote is put above a logger given to the AllLogger of v3 that the step cannot tell:
+// %[1]s is a logger type of the app whose field Logger rules out the method Logger, and %[2]s its
+// adapter.
+const loggerAdapterNote = "// TODO: if this logger is a *%[1]s, wrap it in %[2]s (%[2]s{logger}): its field Logger rules out the method Logger of the AllLogger of v3"
+
+// loggerType is a named type as a file refers to it: qual is the name of its package, "" for the
+// package of the file, and ptr is set for a pointer to it.
+type loggerType struct {
+	qual, name string
+	ptr        bool
+}
+
+// typeRef returns the named type that e refers to, T, *T, pkg.T or *pkg.T, an instance of a
+// generic type included.
+func typeRef(e ast.Expr) (loggerType, bool) {
+	var t loggerType
+	if star, ok := e.(*ast.StarExpr); ok {
+		t.ptr, e = true, star.X
+	}
+	switch x := e.(type) {
+	case *ast.IndexExpr:
+		e = x.X
+	case *ast.IndexListExpr:
+		e = x.X
+	}
+	switch x := e.(type) {
+	case *ast.Ident:
+		t.name = x.Name
+		return t, true
+	case *ast.SelectorExpr:
+		pkg, ok := x.X.(*ast.Ident)
+		t.qual, t.name = pkg.Name, x.Sel.Name
+		return t, ok
+	}
+	return t, false
+}
+
 // wrapLoggers puts a logger of the app whose field Logger rules out the method Logger in its
 // adapter where it is an AllLogger: the value of a variable of the type AllLogger, or the
-// argument of SetLogger.
-func wrapLoggers(content string, members func(pkg, typ string) typeMembers) string {
+// argument of SetLogger. A logger there that the step cannot tell, it leaves with a note that
+// names the adapters it may need. dir is the directory of the file.
+func wrapLoggers(content string, idx *loggerIndex, dir string) string {
 	if !strings.Contains(content, "AllLogger") && !strings.Contains(content, "SetLogger") {
 		return content
 	}
-	src, ok := parseForEdits(content)
+	src, ok := parseForEditsResolved(content)
 	if !ok {
 		return content
 	}
@@ -231,24 +272,178 @@ func wrapLoggers(content string, members func(pkg, typ string) typeMembers) stri
 	if logName == "" {
 		return content
 	}
-	pkg := src.file.Name.Name
-	wrap := func(e ast.Expr) {
-		lit := e
-		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
-			lit = u.X
+	// the packages whose loggers may get here: the package of the file, by "", and those of
+	// the module it imports, by the name it gives them
+	pkgs := map[string]string{"": packageKey(dir, src.file.Name.Name)}
+	for _, spec := range src.file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
 		}
-		cl, ok := lit.(*ast.CompositeLit)
+		key, name := idx.packageOf(path)
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		if key != "" && name != "_" && name != "." {
+			pkgs[name] = key
+		}
+	}
+	adapterOf := func(t loggerType) string {
+		key, ok := pkgs[t.qual]
+		if !ok || (t.qual != "" && !token.IsExported(t.name)) || !idx.members[key][t.name].needsAdapter() {
+			return ""
+		}
+		if t.qual == "" {
+			return loggerAdapter(t.name)
+		}
+		return t.qual + "." + loggerAdapter(t.name)
+	}
+	// the adapters that a logger here may need, for the note
+	var notes []string
+	for _, qual := range slices.Sorted(maps.Keys(pkgs)) {
+		for _, typ := range slices.Sorted(maps.Keys(idx.members[pkgs[qual]])) {
+			t := loggerType{qual: qual, name: typ}
+			if adapter := adapterOf(t); adapter != "" {
+				name := typ
+				if qual != "" {
+					name = qual + "." + typ
+				}
+				notes = append(notes, fmt.Sprintf(loggerAdapterNote, name, adapter))
+			}
+		}
+	}
+	if len(notes) == 0 {
+		return content
+	}
+
+	// result returns the type that a call of a function of the module returns.
+	result := func(call *ast.CallExpr) (loggerType, bool) {
+		var t loggerType
+		var fn string
+		switch f := call.Fun.(type) {
+		case *ast.Ident:
+			if f.Obj != nil {
+				fd, ok := f.Obj.Decl.(*ast.FuncDecl)
+				if !ok || fd.Recv != nil || fd.Type.Results.NumFields() != 1 {
+					return t, false
+				}
+				return typeRef(fd.Type.Results.List[0].Type)
+			}
+			fn = f.Name
+		case *ast.SelectorExpr:
+			pkg, ok := f.X.(*ast.Ident)
+			if !ok || pkg.Obj != nil {
+				return t, false
+			}
+			t.qual, fn = pkg.Name, f.Sel.Name
+		default:
+			return t, false
+		}
+		res, ok := idx.results[pkgs[t.qual]][fn]
 		if !ok {
-			return
+			return t, false
 		}
-		typ, ok := cl.Type.(*ast.Ident)
-		if !ok {
-			return
+		t.ptr, t.name = strings.HasPrefix(res, "*"), strings.TrimPrefix(res, "*")
+		return t, true
+	}
+	// declared returns the type of the variable id, as its declaration tells.
+	declared := func(id *ast.Ident) (loggerType, bool) {
+		if id.Obj == nil || id.Obj.Kind != ast.Var {
+			return loggerType{}, false
 		}
-		if m := members(pkg, typ.Name); !m.field || !m.logger || m.getter {
-			return
+		var typ, value ast.Expr
+		switch d := id.Obj.Decl.(type) {
+		case *ast.Field:
+			typ = d.Type
+		case *ast.ValueSpec:
+			typ = d.Type
+			for i, name := range d.Names {
+				if name.Obj == id.Obj && len(d.Values) == len(d.Names) {
+					value = d.Values[i]
+				}
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range d.Lhs {
+				if name, ok := lhs.(*ast.Ident); ok && name.Obj == id.Obj && d.Tok == token.DEFINE && len(d.Lhs) == len(d.Rhs) {
+					value = d.Rhs[i]
+				}
+			}
 		}
-		src.replace(e, loggerAdapter(typ.Name)+"{&"+src.text(cl)+"}")
+		if typ != nil {
+			return typeRef(typ)
+		}
+		switch v := value.(type) {
+		case *ast.CompositeLit:
+			return typeRef(v.Type)
+		case *ast.UnaryExpr:
+			if lit, ok := v.X.(*ast.CompositeLit); ok && v.Op == token.AND {
+				t, ok := typeRef(lit.Type)
+				t.ptr = true
+				return t, ok
+			}
+		case *ast.CallExpr:
+			return result(v)
+		}
+		return loggerType{}, false
+	}
+	// wrapped returns e in its adapter, and reports whether the step can tell what e is: ""
+	// and true for a logger that needs no adapter.
+	wrapped := func(e ast.Expr) (string, bool) {
+		var t loggerType
+		ok := false
+		switch v := e.(type) {
+		case *ast.CompositeLit:
+			t, ok = typeRef(v.Type)
+			if adapter := adapterOf(t); ok && adapter != "" {
+				return adapter + "{&" + src.text(v) + "}", true
+			}
+			return "", true
+		case *ast.UnaryExpr:
+			switch x := v.X.(type) {
+			case *ast.CompositeLit:
+				t, ok = typeRef(x.Type)
+			case *ast.Ident:
+				t, ok = declared(x)
+				ok = ok && !t.ptr
+			}
+			if !ok || v.Op != token.AND {
+				return "", false
+			}
+			t.ptr = true
+		case *ast.Ident:
+			if isNilIdent(v) && v.Obj == nil {
+				return "", true
+			}
+			t, ok = declared(v)
+		case *ast.CallExpr:
+			t, ok = result(v)
+		}
+		adapter := adapterOf(t)
+		switch {
+		case !ok:
+			return "", false
+		case adapter == "":
+			return "", true
+		case !t.ptr:
+			// a value of the logger: its adapter takes a pointer
+			if id, isIdent := e.(*ast.Ident); isIdent {
+				return adapter + "{&" + id.Name + "}", true
+			}
+			return "", false
+		}
+		return adapter + "{" + src.text(e) + "}", true
+	}
+	parents := src.parents()
+	sink := func(e ast.Expr) {
+		text, known := wrapped(e)
+		switch {
+		case text != "":
+			src.replace(e, text)
+		case !known:
+			for _, note := range notes {
+				src.noteAbove(noteTarget(parents, e), note)
+			}
+		}
 	}
 	isLogType := func(e ast.Expr, name string) bool {
 		if idx, ok := e.(*ast.IndexExpr); ok {
@@ -256,17 +451,87 @@ func wrapLoggers(content string, members func(pkg, typ string) typeMembers) stri
 		}
 		return isPkgSelector(e, logName, name)
 	}
+	isAllLogger := func(e ast.Expr) bool { return isLogType(e, "AllLogger") }
+	// sinks puts each value in its adapter where the types its holders were declared with
+	// are AllLogger: a parameter, a result, a variable or a field
+	sinks := func(values, typs []ast.Expr) {
+		if len(values) != len(typs) {
+			return
+		}
+		for i, v := range values {
+			if isAllLogger(typs[i]) {
+				sink(v)
+			}
+		}
+	}
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
-			if n.Type != nil && isLogType(n.Type, "AllLogger") {
+			if n.Type != nil && isAllLogger(n.Type) {
 				for _, v := range n.Values {
-					wrap(v)
+					sink(v)
 				}
 			}
 		case *ast.CallExpr:
 			if isLogType(n.Fun, "SetLogger") && len(n.Args) == 1 {
-				wrap(n.Args[0])
+				sink(n.Args[0])
+			}
+			// a function of the file
+			if fn, ok := n.Fun.(*ast.Ident); ok && fn.Obj != nil && n.Ellipsis == token.NoPos {
+				if fd, ok := fn.Obj.Decl.(*ast.FuncDecl); ok {
+					sinks(n.Args, fieldTypes(fd.Type.Params))
+				}
+			}
+		case *ast.ReturnStmt:
+			for p := parents[n]; p != nil; p = parents[p] {
+				if fd, ok := p.(*ast.FuncDecl); ok {
+					sinks(n.Results, fieldTypes(fd.Type.Results))
+					break
+				}
+				if fl, ok := p.(*ast.FuncLit); ok {
+					sinks(n.Results, fieldTypes(fl.Type.Results))
+					break
+				}
+			}
+		case *ast.AssignStmt:
+			if n.Tok != token.ASSIGN || len(n.Lhs) != len(n.Rhs) {
+				return true
+			}
+			for i, lhs := range n.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Obj != nil && id.Obj.Kind == ast.Var {
+					if vs, ok := id.Obj.Decl.(*ast.ValueSpec); ok && vs.Type != nil && isAllLogger(vs.Type) {
+						sink(n.Rhs[i])
+					}
+				}
+			}
+		case *ast.CompositeLit:
+			// a field of a struct type of the file
+			id, ok := n.Type.(*ast.Ident)
+			if !ok || id.Obj == nil {
+				return true
+			}
+			spec, ok := id.Obj.Decl.(*ast.TypeSpec)
+			if !ok {
+				return true
+			}
+			st, ok := spec.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, elt := range n.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key, ok := kv.Key.(*ast.Ident)
+				if !ok {
+					continue
+				}
+				for _, f := range st.Fields.List {
+					if isAllLogger(f.Type) && slices.ContainsFunc(f.Names, func(n *ast.Ident) bool { return n.Name == key.Name }) {
+						sink(kv.Value)
+					}
+				}
 			}
 		}
 		return true
@@ -305,13 +570,19 @@ func usesDecl(body ast.Node, decl *ast.Ident) bool {
 	return used
 }
 
+// needsAdapter reports whether a logger of the app gets an adapter for the AllLogger of v3: its
+// field Logger rules out the method Logger.
+func (m typeMembers) needsAdapter() bool {
+	return m.field && m.logger && !m.getter
+}
+
 // typeMembers tells which members named Logger a type of the app has.
 type typeMembers struct {
 	field  bool // a field named Logger, embedded or not
 	method bool // a method named Logger
 	getter bool // the method takes nothing and returns one value, as the Logger() T of v3
-	// logger is set for a logger of the app: a type with a method WithContext that returns a
-	// CommonLogger
+	// logger is set for a logger of the app: a type, not a generic one, with a method
+	// WithContext of a context, or of an any once migrated, that returns a CommonLogger of Fiber
 	logger bool
 }
 
@@ -321,9 +592,49 @@ func packageKey(dir, name string) string {
 	return dir + "\x00" + name
 }
 
-// loggerMembers returns, by packageKey, the types of the app that have a member named Logger.
-func loggerMembers(cwd string) (map[string]map[string]typeMembers, error) {
-	members := map[string]map[string]typeMembers{}
+// loggerIndex is what the loggers of the app need to know of the packages of the module.
+type loggerIndex struct {
+	// members are the types of the app that have a member named Logger, by packageKey
+	members map[string]map[string]typeMembers
+	// results are the types that the functions of the app return, "T" or "*T" of a type of their
+	// package, by packageKey
+	results map[string]map[string]string
+	// pkgNames are the names of the packages of the app, but test packages, by directory
+	pkgNames map[string]string
+	module   string // the module path of the app
+}
+
+// packageOf returns the packageKey of the package of the module that path imports, and its name.
+func (x *loggerIndex) packageOf(path string) (string, string) {
+	var dir string
+	switch {
+	case x.module == "":
+		return "", ""
+	case path == x.module:
+		dir = "."
+	case strings.HasPrefix(path, x.module+"/"):
+		dir = filepath.FromSlash(strings.TrimPrefix(path, x.module+"/"))
+	default:
+		return "", ""
+	}
+	name, ok := x.pkgNames[dir]
+	if !ok {
+		return "", ""
+	}
+	return packageKey(dir, name), name
+}
+
+// loggerMembers returns the types of the app that have a member named Logger, and what the loggers
+// of the app need to know of the packages of the module.
+func loggerMembers(cwd string) (*loggerIndex, error) {
+	idx := &loggerIndex{
+		members: map[string]map[string]typeMembers{}, results: map[string]map[string]string{},
+		pkgNames: map[string]string{},
+	}
+	if data, err := os.ReadFile(filepath.Join(cwd, "go.mod")); err == nil { // #nosec G304 -- the go.mod of the project
+		idx.module = modfile.ModulePath(data)
+	}
+	members := idx.members
 	set := func(pkg, typ string, update func(*typeMembers)) {
 		if members[pkg] == nil {
 			members[pkg] = map[string]typeMembers{}
@@ -333,14 +644,20 @@ func loggerMembers(cwd string) (map[string]map[string]typeMembers, error) {
 		members[pkg][typ] = m
 	}
 	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
-		if !strings.Contains(content, "Logger") && !strings.Contains(content, "WithContext") {
-			return content
-		}
 		file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.SkipObjectResolution)
 		if err != nil {
 			return content
 		}
-		pkg := packageKey(filepath.Dir(rel), file.Name.Name)
+		dir := filepath.Dir(rel)
+		pkg := packageKey(dir, file.Name.Name)
+		if !strings.HasSuffix(file.Name.Name, "_test") {
+			idx.pkgNames[dir] = file.Name.Name
+		}
+		importName := func(re *regexp.Regexp) string {
+			src := &sourceEdits{file: file}
+			return src.importName(re)
+		}
+		logName, contextName := importName(fiberLogPath), importName(contextPath)
 		for _, decl := range file.Decls {
 			switch d := decl.(type) {
 			case *ast.GenDecl:
@@ -360,7 +677,19 @@ func loggerMembers(cwd string) (map[string]map[string]typeMembers, error) {
 					}
 				}
 			case *ast.FuncDecl:
-				if d.Recv == nil || len(d.Recv.List) != 1 {
+				if d.Recv == nil {
+					// what a function of the package returns
+					if d.Type.Results.NumFields() == 1 {
+						if t, ok := typeRef(d.Type.Results.List[0].Type); ok && t.qual == "" {
+							if idx.results[pkg] == nil {
+								idx.results[pkg] = map[string]string{}
+							}
+							idx.results[pkg][d.Name.Name] = map[bool]string{true: "*", false: ""}[t.ptr] + t.name
+						}
+					}
+					continue
+				}
+				if len(d.Recv.List) != 1 {
 					continue
 				}
 				switch d.Name.Name {
@@ -371,10 +700,13 @@ func loggerMembers(cwd string) (map[string]map[string]typeMembers, error) {
 						m.getter = m.getter || getter
 					})
 				case "WithContext":
-					if d.Type.Results.NumFields() == 1 {
-						if sel, ok := d.Type.Results.List[0].Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "CommonLogger" {
-							set(pkg, baseTypeName(d.Recv.List[0].Type), func(m *typeMembers) { m.logger = true })
-						}
+					// a generic logger gets no adapter
+					recv := d.Recv.List[0].Type
+					if star, ok := recv.(*ast.StarExpr); ok {
+						recv = star.X
+					}
+					if id, ok := recv.(*ast.Ident); ok && isLoggerWithContext(d, logName, contextName) {
+						set(pkg, id.Name, func(m *typeMembers) { m.logger = true })
 					}
 				}
 			}
@@ -383,7 +715,24 @@ func loggerMembers(cwd string) (map[string]map[string]typeMembers, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("failed to find the members named Logger: %w", err)
 	}
-	return members, nil
+	return idx, nil
+}
+
+// isLoggerWithContext reports whether fn is the WithContext of a logger of the app: it takes a
+// context, or an any once migrated, and returns a CommonLogger of Fiber.
+func isLoggerWithContext(fn *ast.FuncDecl, logName, contextName string) bool {
+	params, results := fn.Type.Params.List, fn.Type.Results
+	if logName == "" || len(params) != 1 || len(params[0].Names) > 1 || results.NumFields() != 1 ||
+		!isPkgSelector(results.List[0].Type, logName, "CommonLogger") {
+		return false
+	}
+	switch t := params[0].Type.(type) {
+	case *ast.Ident:
+		return t.Name == "any"
+	case *ast.InterfaceType:
+		return t.Methods.NumFields() == 0
+	}
+	return contextName != "" && isPkgSelector(params[0].Type, contextName, "Context")
 }
 
 // fieldNamed reports whether field declares a field called name: an embedded type of that

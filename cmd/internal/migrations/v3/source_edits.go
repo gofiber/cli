@@ -491,3 +491,32 @@ func lineEnd(s string, i int) int {
 	}
 	return len(s)
 }
+
+// noteTarget returns the statement of a block, or the declaration of the file, that holds n.
+func noteTarget(parents map[ast.Node]ast.Node, n ast.Node) ast.Node {
+	for p := n; p != nil; p = parents[p] {
+		switch parents[p].(type) {
+		case *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
+			if _, ok := p.(ast.Stmt); ok {
+				return p
+			}
+		case *ast.File:
+			return p
+		}
+	}
+	return nil
+}
+
+// fieldTypes returns the type of each of the parameters or the results of list.
+func fieldTypes(list *ast.FieldList) []ast.Expr {
+	if list == nil {
+		return nil
+	}
+	var typs []ast.Expr
+	for _, f := range list.List {
+		for range max(1, len(f.Names)) {
+			typs = append(typs, f.Type)
+		}
+	}
+	return typs
+}
