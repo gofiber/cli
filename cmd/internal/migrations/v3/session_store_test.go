@@ -108,6 +108,40 @@ func resetAll(s *session.Store) error {
 	assert.Equal(t, content, readFile(t, file))
 }
 
+// The context of the request that Delete and Reset get is the Context of v3: a migration run
+// again with --force must not take it for the Context of v2, the *fasthttp.RequestCtx.
+func Test_MigrateSessionStore_ContextArgsStayOnRerun(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/session"
+)
+
+var store = session.New()
+
+func register(app *fiber.App) {
+	app.Get("/", func(c fiber.Ctx) error {
+		return store.Delete(c.Query("id"))
+	})
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContextMethods(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateSessionStore(cmd, dir, nil, nil))
+	migrated := readFile(t, file)
+	assert.Contains(t, migrated, "\t\treturn store.Delete(c.Context(), c.Query(\"id\"))\n")
+
+	require.NoError(t, v3.MigrateContextMethods(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateSessionStore(cmd, dir, nil, nil))
+	assert.Equal(t, migrated, readFile(t, file))
+}
+
 // A store that another file of the package declares is a store too: Delete and Reset get the
 // context of the request, and the sessions of its Get are released.
 func Test_MigrateSessionStore_StoreOfAnotherFile(t *testing.T) {
