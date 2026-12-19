@@ -26,6 +26,10 @@ fiber migrate --to 3.0.0
 - `--include` – Comma-separated list of files to include in the migration. Supports glob and regex patterns
 - `--exclude` – Comma-separated list of files to exclude from the migration. Supports glob and regex patterns
 
+`--include` and `--exclude` choose the files that change. The migration still reads the
+other files to learn what the project holds, such as the packages that import Fiber or the
+middlewares that the app registers.
+
 ## Files that are left as they were
 
 When a rewrite would leave a Go file that does not parse, `fiber migrate` keeps the

@@ -172,6 +172,38 @@ func ChangeFileContentWithPath(cwd string, processorFn func(rel, content string)
 	return changed, nil
 }
 
+// ReadGoFiles calls fn with the path relative to cwd and the content of every Go file
+// under cwd outside a vendor directory, whatever the include and exclude filters say: the
+// filters choose the files a migration changes, and a step that learns what the project
+// holds reads the files they leave out too.
+func ReadGoFiles(cwd string, fn func(rel, content string)) error {
+	err := filepath.Walk(cwd, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() && info.Name() == vendorDir {
+			return filepath.SkipDir
+		}
+		if info.IsDir() || !strings.HasSuffix(info.Name(), ".go") {
+			return nil
+		}
+		rel, err := filepath.Rel(cwd, path)
+		if err != nil {
+			rel = path
+		}
+		content, err := os.ReadFile(path) // #nosec G304
+		if err != nil {
+			return fmt.Errorf("read file %s: %w", path, err)
+		}
+		fn(rel, string(content))
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("error while traversing the directory tree: %w", err)
+	}
+	return nil
+}
+
 func matchPatternList(name string, patterns []string) bool {
 	for _, p := range patterns {
 		if matchPattern(name, p) {

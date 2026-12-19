@@ -61,11 +61,10 @@ const localsBasicauthNote = "// TODO: v3's basicauth middleware does not expose 
 func MigrateMiddlewareLocals(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	keys := localsKeys{custom: map[string][]int{}, defaults: map[string][]int{}}
 	used := map[string]bool{}
-	// The first walk only looks: which middlewares the project uses, and the keys their
-	// configs set.
-	if _, err := internal.ChangeFileContent(cwd, func(content string) string {
+	// The first walk only looks, at the files the filters leave out too: which middlewares
+	// the project uses, and the keys their configs set.
+	if err := internal.ReadGoFiles(cwd, func(_, content string) {
 		recordLocalsKeys(content, keys, used)
-		return content
 	}); err != nil {
 		return fmt.Errorf("failed to gather middleware locals: %w", err)
 	}

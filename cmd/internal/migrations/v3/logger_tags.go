@@ -63,12 +63,12 @@ func (o localsTagOrder) rename() bool { return o.used && o.first && !o.after }
 func MigrateLoggerTags(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	orders := make([]localsTagOrder, len(loggerLocalsTags))
 	usesLogger := false
-	// The first walk only looks: where the middlewares are made decides the formats, and a
-	// project that does not import the logger of Fiber has no format of it.
-	if _, err := internal.ChangeFileContent(cwd, func(content string) string {
+	// The first walk only looks, at the files the filters leave out too: where the
+	// middlewares are made decides the formats, and a project that does not import the
+	// logger of Fiber has no format of it.
+	if err := internal.ReadGoFiles(cwd, func(_, content string) {
 		recordLocalsTagOrder(content, orders)
 		usesLogger = usesLogger || middlewareImportName(content, "logger") != ""
-		return content
 	}); err != nil {
 		return fmt.Errorf("failed to migrate logger tags: %w", err)
 	}

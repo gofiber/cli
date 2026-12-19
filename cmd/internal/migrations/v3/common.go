@@ -555,14 +555,13 @@ func importsFiber(src string) bool {
 
 // fiberPackages returns the directories under cwd that hold a Go file that imports Fiber
 // itself: a file of such a package may use an app of Fiber that another file of it made,
-// without importing Fiber.
+// without importing Fiber. The files that the filters of the migration leave out count too.
 func fiberPackages(cwd string) (map[string]bool, error) {
 	dirs := map[string]bool{}
-	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+	if err := internal.ReadGoFiles(cwd, func(rel, content string) {
 		if importsFiber(content) {
 			dirs[filepath.Dir(rel)] = true
 		}
-		return content
 	}); err != nil {
 		return nil, fmt.Errorf("find the packages that import fiber: %w", err)
 	}

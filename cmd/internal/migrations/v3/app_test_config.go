@@ -150,19 +150,18 @@ type appResults struct {
 }
 
 // projectAppSources returns what the Go files under cwd that import Fiber declare to give
-// an app of Fiber.
+// an app of Fiber, the files that the filters of the migration leave out included.
 func projectAppSources(cwd string) (*appSources, error) {
 	srcs := &appSources{funcs: map[string]appResults{}, vars: map[string]bool{}, fields: map[string]bool{}}
-	if _, err := internal.ChangeFileContentWithPath(cwd, func(_, content string) string {
+	if err := internal.ReadGoFiles(cwd, func(_, content string) {
 		if !importsFiber(content) {
-			return content
+			return
 		}
 		if src, ok := parseForEdits(content); ok {
 			if fiber := src.importName(renameFiberPath); fiber != "" {
 				srcs.add(src.file, fiber)
 			}
 		}
-		return content
 	}); err != nil {
 		return nil, fmt.Errorf("find the apps of fiber of the project: %w", err)
 	}
