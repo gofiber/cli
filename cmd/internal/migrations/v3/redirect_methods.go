@@ -88,16 +88,13 @@ func migrateRedirectContent(content string) string {
 			if len(args) == 0 {
 				return true
 			}
+			// RedirectToRoute(routeName string, params Map, status ...int) of v2
 			method, target = "Route", src.text(args[0])
-			rest := args[1:]
-			if len(rest) == 1 && isStatusArg(rest[0]) {
-				status, rest = rest[0], nil
+			if len(args) > 2 {
+				status = args[2]
 			}
-			if len(rest) > 1 {
-				status = rest[1]
-			}
-			if len(rest) > 0 && !isNilIdent(rest[0]) {
-				cfg, note := redirectConfig(src, rest[0], fiber)
+			if len(args) > 1 && !isNilIdent(args[1]) {
+				cfg, note := redirectConfig(src, args[1], fiber)
 				target += ", " + cfg
 				needFiber = true
 				if note != "" {
@@ -166,26 +163,6 @@ func redirectConfig(src *sourceEdits, params ast.Expr, fiber string) (cfg, note 
 func isNilIdent(e ast.Expr) bool {
 	id, ok := e.(*ast.Ident)
 	return ok && id.Name == identNil
-}
-
-// isStatusArg reports whether e reads like a status code: an integer literal or a constant
-// named Status.
-func isStatusArg(expr ast.Expr) bool {
-	switch v := expr.(type) {
-	case *ast.BasicLit:
-		if v.Kind != token.INT {
-			return false
-		}
-		_, err := strconv.Atoi(v.Value)
-		return err == nil
-	case *ast.UnaryExpr:
-		return (v.Op == token.ADD || v.Op == token.SUB) && isStatusArg(v.X)
-	case *ast.SelectorExpr:
-		_, ok := v.X.(*ast.Ident)
-		return ok && strings.HasPrefix(v.Sel.Name, "Status")
-	}
-
-	return false
 }
 
 // stringValue returns the string a literal holds.

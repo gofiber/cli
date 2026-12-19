@@ -27,7 +27,7 @@ func handler(c fiber.Ctx) error {
     c.RedirectBack()
     c.RedirectBack("/fallback", 301)
     c.RedirectToRoute("home")
-    c.RedirectToRoute("home-redirect", 301)
+    c.RedirectToRoute("home-redirect", nil, 301)
     c.RedirectToRoute("dashboard", fiber.Map{}, 308)
     return nil
 }
@@ -162,4 +162,30 @@ func handler(c fiber.Ctx, code int) error {
 	content := readFile(t, file)
 	assert.Contains(t, content, "\t_ = c.Redirect().Status(code).Back(\"/\")\n")
 	assert.Contains(t, content, "\treturn c.Redirect().Status(code).Route(\"user\", fiber.RedirectConfig{Params: fiber.Map{}})\n")
+}
+
+// The second argument of RedirectToRoute is the Map of params in v2, whatever its name
+// reads like, and the third the status.
+func Test_MigrateRedirectMethods_RouteArgsByPosition(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v2"
+
+type routes struct{ StatusMap fiber.Map }
+
+func handler(c *fiber.Ctx, cfg routes) error {
+	_ = c.RedirectToRoute("user", cfg.StatusMap)
+	return c.RedirectToRoute("home", nil, fiber.StatusMovedPermanently)
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateRedirectMethods(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t_ = c.Redirect().Route(\"user\", fiber.RedirectConfig{Params: cfg.StatusMap})\n")
+	assert.Contains(t, content, "\treturn c.Redirect().Status(fiber.StatusMovedPermanently).Route(\"home\")\n")
 }
