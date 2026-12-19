@@ -214,8 +214,11 @@ func replaceFieldImpl(src, field string, unquote bool, fn func(indent, val, comm
 		if (loc[0] > 0 && isIdentifierChar(src[loc[0]-1])) || slices.ContainsFunc(comments, func(r [2]int) bool {
 			return loc[0] >= r[0] && loc[0] < r[1]
 		}) {
-			b.WriteString(src[pos:loc[1]]) //nolint:errcheck // WriteString never returns an error
-			pos = loc[1]
+			// past the name and its colon only: the white space behind them may hold the
+			// indentation of the next field
+			end := loc[0] + len(field) + 1
+			b.WriteString(src[pos:end]) //nolint:errcheck // WriteString never returns an error
+			pos = end
 			continue
 		}
 

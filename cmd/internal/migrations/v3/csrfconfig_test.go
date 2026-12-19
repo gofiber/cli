@@ -90,6 +90,33 @@ var _ = csrf.New(csrf.Config{
 	assert.Contains(t, buf.String(), "Migrating CSRF middleware configs")
 }
 
+// A KeyLookup named at the end of a comment line is no field: the field on the next line is
+// migrated.
+//
+//nolint:dupword // the comment ends with the name of the field below it, which the test is about
+func Test_MigrateCSRFConfig_KeyLookupAfterComment(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+import (
+    "github.com/gofiber/fiber/v2/middleware/csrf"
+)
+var _ = csrf.New(csrf.Config{
+    // the old KeyLookup:
+    KeyLookup: "header:X-CSRF-Token",
+})`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateCSRFConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t// the old KeyLookup:\n")
+	assert.Contains(t, content, `Extractor: extractors.FromHeader("X-CSRF-Token")`)
+	assert.NotContains(t, content, `KeyLookup: "header`)
+}
+
 func Test_MigrateCSRFConfig_KeyLookup_Form(t *testing.T) {
 	t.Parallel()
 
