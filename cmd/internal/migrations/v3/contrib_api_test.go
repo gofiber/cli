@@ -2,6 +2,7 @@ package v3_test
 
 import (
 	"bytes"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,8 +47,9 @@ func register(app *fiber.App) {
 	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, "\t// TODO: the i18n of contrib for v3 is no middleware: New makes a translator, which Localize and MustLocalize are methods of\n\tapp.Use(fiberi18n.New(")
-	assert.Contains(t, content, "\t\t// TODO: the i18n of contrib for v3 is no middleware: New makes a translator, which Localize and MustLocalize are methods of\n\t\tmsg, err := fiberi18n.Localize(c, \"welcome\")\n")
+	assert.Contains(t, content, "// translator localizes messages, as the i18n middleware did in v2.\nvar translator *fiberi18n.I18n\n\nfunc register(app *fiber.App) {\n\ttranslator = fiberi18n.New(&fiberi18n.Config{})\n")
+	assert.Contains(t, content, "\t\tmsg, err := translator.Localize(c, \"welcome\")\n")
+	assert.NotContains(t, content, "TODO: the i18n")
 	assert.Contains(t, content, "app.Use(fiberzerolog.New(fiberzerolog.Config{Next: func(c fiber.Ctx) bool { return slices.Contains([]string{\"/health\"}, c.Path()) }}))")
 	assert.Contains(t, content, "\t\t// TODO: the zerolog of contrib for v3 has no SkipURIs: skip these paths in Next\n\t\tSkipURIs: []string{\"/health\"},\n")
 	assert.Contains(t, buf.String(), "Migrating the APIs of contrib that v3 changed")
@@ -81,6 +83,142 @@ func handler(c fiber.Ctx) error {
 
 	var buf bytes.Buffer
 	require.NoError(t, v3.MigrateContribAPI(newCmd(&buf), dir, nil, nil))
-	assert.Contains(t, readFile(t, file), "\t\t\t// TODO: the sentry of contrib for v3 needs sentry-go v0.46 or later, which has no Scope.SetExtra: use SetAttributes\n"+
-		"\t\t\tscope.SetExtra(\"path\", c.Path())\n")
+	assert.Contains(t, readFile(t, file), "\t\t\t// TODO: sentry-go has no SetExtra: the value is a context of its own, which Sentry shows under Contexts, not Additional Data\n"+
+		"\t\t\tscope.SetContext(\"path\", sentry.Context{\"value\": c.Path()})\n")
+}
+
+// The translator of a package replaces its i18n middleware: the config loses the Next it
+// has no more, the middleware goes from a Use with other handlers, and the calls in the other
+// files of the package become methods of the translator. Another package keeps its note.
+func Test_MigrateContribAPI_I18nPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example\n\ngo 1.25\n",
+		"app.go": `package main
+
+import (
+	fiberi18n "github.com/gofiber/contrib/v3/i18n"
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/logger"
+)
+
+// New returns the app.
+func New() *fiber.App {
+	app := fiber.New()
+	app.Use(logger.New(), fiberi18n.New(&fiberi18n.Config{
+		Next:     func(c fiber.Ctx) bool { return false },
+		RootPath: "./localize",
+	}))
+	app.Get("/", hello)
+	return app
+}
+`,
+		"handlers.go": `package main
+
+import (
+	fiberi18n "github.com/gofiber/contrib/v3/i18n"
+	"github.com/gofiber/fiber/v3"
+)
+
+func hello(c fiber.Ctx) error {
+	return c.SendString(fiberi18n.MustLocalize(c, "welcome"))
+}
+`,
+		"other/other.go": `package other
+
+import (
+	fiberi18n "github.com/gofiber/contrib/v3/i18n"
+	"github.com/gofiber/fiber/v3"
+)
+
+func Hello(c fiber.Ctx) error {
+	return c.SendString(fiberi18n.MustLocalize(c, "welcome"))
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
+
+	app := readFile(t, filepath.Join(dir, "app.go"))
+	assert.Contains(t, app, `// translator localizes messages, as the i18n middleware did in v2.
+var translator *fiberi18n.I18n
+
+// New returns the app.
+func New() *fiber.App {
+	app := fiber.New()
+	translator = fiberi18n.New(&fiberi18n.Config{
+		// TODO: the translator of v3 has no Next: it localizes the messages of every request
+		RootPath: "./localize",
+	})
+	app.Use(logger.New())
+	app.Get("/", hello)
+`)
+	handlers := readFile(t, filepath.Join(dir, "handlers.go"))
+	assert.Contains(t, handlers, "\treturn c.SendString(translator.MustLocalize(c, \"welcome\"))\n")
+	other := readFile(t, filepath.Join(dir, "other", "other.go"))
+	assert.Contains(t, other, "\t// TODO: the i18n of contrib for v3 is no middleware: New makes a translator, which Localize and MustLocalize are methods of\n\treturn c.SendString(fiberi18n.MustLocalize(c, \"welcome\"))\n")
+
+	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
+	assert.Equal(t, app, readFile(t, filepath.Join(dir, "app.go")))
+	assert.Equal(t, handlers, readFile(t, filepath.Join(dir, "handlers.go")))
+	assert.Equal(t, other, readFile(t, filepath.Join(dir, "other", "other.go")))
+}
+
+// The sentry of contrib for v3 brings a sentry-go without the extras of a scope to the whole
+// module: each file of the module that sets them moves to contexts. A module without the
+// sentry of contrib keeps its sentry-go, and its extras.
+func Test_MigrateContribAPI_SentryModule(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	report := `package reports
+
+import "github.com/getsentry/sentry-go"
+
+func Report(scope *sentry.Scope, extras map[string]any) {
+	scope.SetExtra("job", "nightly")
+	scope.SetExtras(extras)
+	scope.RemoveExtra("job")
+}
+`
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example\n\ngo 1.25\n",
+		"main.go": `package main
+
+import (
+	fibersentry "github.com/gofiber/contrib/v3/sentry"
+	"github.com/gofiber/fiber/v3"
+)
+
+func main() {
+	app := fiber.New()
+	app.Use(fibersentry.New(fibersentry.Config{}))
+}
+`,
+		"reports/reports.go": report,
+		"tools/go.mod":       "module example/tools\n\ngo 1.25\n",
+		"tools/report.go":    report,
+	})
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
+
+	content := readFile(t, filepath.Join(dir, "reports", "reports.go"))
+	assert.Contains(t, content, `	// TODO: sentry-go has no SetExtra: the value is a context of its own, which Sentry shows under Contexts, not Additional Data
+	scope.SetContext("job", sentry.Context{"value": "nightly"})
+	// TODO: sentry-go has no SetExtra: the value is a context of its own, which Sentry shows under Contexts, not Additional Data
+	for k, v := range extras {
+		scope.SetContext(k, sentry.Context{"value": v})
+	}
+	scope.RemoveContext("job")
+`)
+	assert.Equal(t, report, readFile(t, filepath.Join(dir, "tools", "report.go")))
+
+	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, filepath.Join(dir, "reports", "reports.go")))
 }
