@@ -3,6 +3,7 @@ package v3_test
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -156,4 +157,44 @@ func main() {
 	assert.Contains(t, content, "\t_ = s.App.Listen(\":443\", fiber.ListenConfig{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certs.Load()}}})\n")
 	assert.Contains(t, content, "\t\"crypto/tls\"\n")
 	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3\"\n")
+}
+
+// A TLS helper called on a type of the project that declares a method of that name, in any of
+// its files, is no helper of Fiber: it stays. A Fiber app the file shows is one, by its variable
+// or by the field that holds it, is migrated all the same.
+func Test_MigrateListenMethods_ProjectMethod(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"server.go": `package main
+
+type Server struct{}
+
+func (s *Server) ListenTLS(addr, cert, key string) error { return nil }
+`,
+		"main.go": `package main
+
+import "github.com/gofiber/fiber/v3"
+
+type service struct {
+	App *fiber.App
+}
+
+func run(srv *Server, s *service) {
+	_ = srv.ListenTLS(":8443", "cert.pem", "key.pem")
+	app := fiber.New()
+	_ = app.ListenTLS(":443", "cert.pem", "key.pem")
+	_ = s.App.ListenTLS(":444", "cert.pem", "key.pem")
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateListenMethods(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, filepath.Join(dir, "main.go"))
+	assert.Contains(t, content, `_ = srv.ListenTLS(":8443", "cert.pem", "key.pem")`)
+	assert.Contains(t, content, `_ = app.Listen(":443", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem"})`)
+	assert.Contains(t, content, `_ = s.App.Listen(":444", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem"})`)
 }
