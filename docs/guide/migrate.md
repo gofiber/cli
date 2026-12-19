@@ -52,6 +52,12 @@ takes the context back where the method uses it, and a method `Logger() any` tha
 returns the logger. A logger whose type has a field `Logger`, such as one that embeds
 the `*log.Logger` of the standard library, gets an adapter type of its name with `V3`
 behind it, which has the method and stands for the logger where it is an `AllLogger`.
+The logger goes in its adapter where it is given to `SetLogger`, or to a variable, a
+parameter, a result or a field of the type `AllLogger` that the same file declares: a
+literal, a variable or a parameter of its type, or what a function of the module that
+returns one returns. A logger there that the migration cannot tell gets a `// TODO:` note
+that names the adapters it may need. Where another file declares the `AllLogger` it is
+given to, put such a logger in its adapter by hand.
 
 ## Third-party modules
 
