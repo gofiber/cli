@@ -25,10 +25,30 @@ const (
 	noBodyNote = "// TODO: v3 sends no Content-Type with a request that has no body; v2 sent application/octet-stream"
 	// queryNote is put above a query string moved to v3 that v3 may send otherwise.
 	queryNote = "// TODO: v3 encodes the query again, a space as +; v2 sent the query string as it was given"
+	// debugNote is put above the debug output of v2 to the writer %s.
+	debugNote = "// TODO: v3 writes the debug output of the client to its logger, not to %s: give it one with SetLogger"
+	// retryNote is put above the condition of RetryIf of v2, which v3 has no counterpart of.
+	retryNote = "// TODO: v3 has no RetryIf: the client retries as its RetryConfig says (SetRetryConfig); the condition of v2 is kept here"
+	// streamNote is put above a request whose body v2 streamed.
+	streamNote = "// TODO: v3 sends no stream: the body is read into memory before the request is sent"
+	// unsentNote is put in place of a file %s of v2 that v2 did not send.
+	unsentNote = "// TODO: v2 sent no file of %s without a MultipartForm after it, and neither does this request: add it with AddFiles if it should go"
+	// fieldsNote is put above fields of a multipart form of v2 with no file.
+	fieldsNote = "// TODO: v3 sends fields without a file as a form of application/x-www-form-urlencoded; v2 sent a multipart form"
+	// noUserAgentNote is put above a client of v2 that sent no User-Agent of its own.
+	noUserAgentNote = "// TODO: v3 sends a User-Agent of its own; v2 sent none with NoDefaultUserAgentHeader"
+	// emptyMultipartNote is put in place of a multipart form of v2 with no file and no field.
+	emptyMultipartNote = "// TODO: v3 sends no multipart form without a file or a field; v2 sent an empty one"
 
 	clientV3Path = "github.com/gofiber/fiber/v3/client"
 	// agentRequest is the Request of an agent of v2, and the name of its type
 	agentRequest = "Request"
+	// pkgJSON is the name of encoding/json
+	pkgJSON = "json"
+	// the fields of a Client of v2 that a client of v3 sets
+	fieldUserAgent   = "UserAgent"
+	fieldJSONEncoder = "JSONEncoder"
+	fieldJSONDecoder = "JSONDecoder"
 	// clientNote is put above the code of the client of v2 that the migration leaves.
 	clientNote = `// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)`
 )
@@ -111,10 +131,14 @@ func MigrateClientUsage(cmd *cobra.Command, cwd string, _, _ *semver.Version) er
 type clientMigration struct {
 	src     *sourceEdits
 	parents map[ast.Node]ast.Node
+	// formFiles are the FormFile variables of the file that can be files of v3, by object
+	formFiles map[any]*formFile
+	// clients are the Client variables of the file that can be clients of v3, by object
+	clients map[any]*clientVar
 	fiber   string
 	client  string // the name the client package gets in the file
 	// the imports that new code needs
-	needClient, needBase64, needTLS, needStrings bool
+	needClient, needBase64, needTLS, needStrings, needJSON, needIO, needBytes bool
 }
 
 // migrateClientContent migrates the client code of content. It reports whether it left a
@@ -133,30 +157,83 @@ func migrateClientContent(content string) (string, bool) {
 	}
 	m := &clientMigration{src: src, parents: src.parents(), fiber: fiber, client: clientPackageName(src)}
 
+	m.formFiles = m.formFileVars()
+	m.clients = m.clientVars()
 	handled := map[*ast.CallExpr]bool{}
+	var typed []*agentTx
+	typedFailed := false
 	for _, av := range m.agentVars() {
 		// The first run learns what the agent is given, which the second one needs: v3
 		// overrides an Accept header for a JSON body, and v2 sent a Content-Type of its own
 		// with a body that had none.
 		probe := &agentTx{m: m, av: av, probing: true}
 		ok := probe.run()
-		tx := &agentTx{m: m, av: av, octetStream: probe.sawRawBody && !probe.sawContentType, multipart: probe.sawMultipart}
-		if ok && (!probe.sawJSON || !probe.sawAccept) && tx.run() {
-			src.edits = append(src.edits, tx.edits...)
-			tx.commitNotes()
-			if tx.noBody() {
-				if target := noteTarget(m.parents, av.creation); target != nil {
-					src.noteAbove(target, noBodyNote)
-				}
-			}
-			m.needBase64 = m.needBase64 || tx.base64
-			m.needTLS = m.needTLS || tx.tls
-			m.needStrings = m.needStrings || tx.strs
-			m.needClient = true
+		tx := &agentTx{
+			m: m, av: av, octetStream: probe.sawRawBody && !probe.sawContentType, multipart: probe.sawMultipart,
+			jsonRaw: probe.sawJSON && probe.sawAccept,
 		}
-		handled[av.creation] = true
+		migrated := ok && tx.run()
+		if av.creation != nil {
+			if c := m.clientOf(av.creation); c != nil {
+				// the agents of a client go with it
+				c.done(tx, migrated, false)
+				handled[av.creation] = true
+				continue
+			}
+		}
+		switch {
+		case migrated && (av.typed || tx.escaped):
+			// the types of the file follow such agents, once every one of them is migrated
+			typed = append(typed, tx)
+		case migrated:
+			m.commitAgent(tx)
+		case av.typed || probe.escaped:
+			typedFailed = true
+		}
+		if av.creation != nil {
+			handled[av.creation] = true
+		}
+	}
+	if len(typed) > 0 && !typedFailed {
+		for _, tx := range typed {
+			m.commitAgent(tx)
+		}
+		ast.Inspect(src.file, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && isPkgSelector(sel, m.fiber, "Agent") {
+				src.replace(sel, m.client+".Request")
+				m.needClient = true
+			}
+			return true
+		})
 	}
 	m.anonymousChains(handled)
+	// the clients whose every use and every agent are migrated
+	for _, c := range m.clients {
+		if c.failed || c.migrated != len(c.creations) {
+			continue
+		}
+		src.edits = append(src.edits, c.edits...)
+		for stmt := range c.notes {
+			src.noteAbove(stmt, noUserAgentNote)
+		}
+		for _, p := range c.txs {
+			if p.chain {
+				m.commitChain(p.tx)
+			} else {
+				m.commitAgent(p.tx)
+			}
+		}
+		m.needClient = true
+	}
+	// the FormFile variables whose files an agent sends
+	for _, ff := range m.formFiles {
+		if ff.used {
+			src.edits = append(src.edits, ff.edits...)
+			m.needClient = true
+			m.needIO = m.needIO || ff.needIO
+			m.needBytes = m.needBytes || ff.needIO
+		}
+	}
 
 	out := src.apply()
 	if m.needClient {
@@ -175,7 +252,337 @@ func migrateClientContent(content string) (string, bool) {
 	if m.needStrings && src.importName(stringsPath) == "" {
 		out = addImport(out, pkgStrings)
 	}
+	if m.needJSON && m.jsonName() == pkgJSON && src.importName(regexp.MustCompile(`^encoding/json$`)) == "" {
+		out = addImport(out, "encoding/json")
+	}
+	if m.needIO && src.importName(regexp.MustCompile(`^io$`)) == "" {
+		out = addImport(out, "io")
+	}
+	if m.needBytes && src.importName(regexp.MustCompile(`^bytes$`)) == "" {
+		out = addImport(out, "bytes")
+	}
 	return noteClientLeftovers(out)
+}
+
+// commitChain takes the edits and the notes of a migrated chain of one expression.
+func (m *clientMigration) commitChain(tx *agentTx) {
+	m.src.edits = append(m.src.edits, tx.edits...)
+	tx.commitNotes()
+	m.commitTx(tx)
+}
+
+// clientVar is a Client variable of v2 that can be a client of v3: the edits that make it one,
+// taken only when every agent it makes is migrated, which wait in txs.
+type clientVar struct {
+	notes     map[ast.Node]bool // the statements a note goes above
+	edits     []textEdit
+	creations []*ast.CallExpr
+	txs       []pendingTx
+	migrated  int
+	failed    bool
+}
+
+// pendingTx is the migration of an agent of a client, which waits for the client.
+type pendingTx struct {
+	tx    *agentTx
+	chain bool
+}
+
+// done takes the migration of an agent that c made.
+func (c *clientVar) done(tx *agentTx, migrated, chain bool) {
+	if !migrated {
+		c.failed = true
+		return
+	}
+	c.migrated++
+	c.txs = append(c.txs, pendingTx{tx: tx, chain: chain})
+}
+
+// clientVars returns the Client variables of the file whose every use is understood: made by
+// fiber.AcquireClient or of the fields of a Client, given a field, released, or making agents. v3
+// has no pool of clients: a release goes.
+func (m *clientMigration) clientVars() map[any]*clientVar {
+	vars := map[any]*clientVar{}
+	src := m.src
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		var id *ast.Ident
+		var value ast.Expr
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if n.Tok != token.DEFINE || len(n.Lhs) != 1 || len(n.Rhs) != 1 {
+				return true
+			}
+			lhs, ok := n.Lhs[0].(*ast.Ident)
+			if !ok {
+				return true
+			}
+			id, value = lhs, n.Rhs[0]
+		case *ast.ValueSpec:
+			if len(n.Names) != 1 || len(n.Values) != 1 || n.Type != nil {
+				return true
+			}
+			id, value = n.Names[0], n.Values[0]
+		default:
+			return true
+		}
+		if id.Obj == nil {
+			return true
+		}
+		c := &clientVar{notes: map[ast.Node]bool{}}
+		edit := func(n ast.Node, text string) {
+			c.edits = append(c.edits, textEdit{start: src.offset(n.Pos()), end: src.offset(n.End()), text: text})
+		}
+		drop := func(stmt ast.Stmt) {
+			if start, end, ok := src.ownsLine(stmt); ok {
+				c.edits = append(c.edits, textEdit{start: start, end: end})
+				return
+			}
+			edit(stmt, "")
+		}
+		newClient, ok := m.newClient(value, func(note bool) {
+			if note {
+				c.notes[noteTarget(m.parents, value)] = true
+			}
+		})
+		if !ok {
+			return true
+		}
+		edit(value, newClient)
+		ok = true
+		ast.Inspect(src.file, func(n ast.Node) bool {
+			u, isIdent := n.(*ast.Ident)
+			if !ok || !isIdent || u == id || u.Obj != id.Obj {
+				return ok
+			}
+			switch p := m.parents[u].(type) {
+			case *ast.CallExpr:
+				stmt, isStmt := m.parents[p].(ast.Stmt)
+				if !isPkgSelector(p.Fun, m.fiber, "ReleaseClient") || len(p.Args) != 1 || !isStmt {
+					ok = false
+					return false
+				}
+				drop(stmt)
+			case *ast.SelectorExpr:
+				if call, isCall := m.parents[p].(*ast.CallExpr); isCall && call.Fun == p {
+					if _, isMethod := agentMethods[p.Sel.Name]; isMethod && len(call.Args) == 1 {
+						c.creations = append(c.creations, call)
+						return true
+					}
+					ok = false
+					return false
+				}
+				assign, isAssign := m.parents[p].(*ast.AssignStmt)
+				if !isAssign || assign.Tok != token.ASSIGN || len(assign.Lhs) != 1 || assign.Lhs[0] != p {
+					ok = false
+					return false
+				}
+				value := src.text(assign.Rhs[0])
+				switch p.Sel.Name {
+				case fieldUserAgent:
+					edit(assign, u.Name+".SetUserAgent("+value+")")
+				case fieldJSONEncoder:
+					edit(assign, u.Name+".SetJSONMarshal("+value+")")
+				case fieldJSONDecoder:
+					edit(assign, u.Name+".SetJSONUnmarshal("+value+")")
+				case "NoDefaultUserAgentHeader":
+					if value != identFalse {
+						c.notes[assign] = true
+					}
+					drop(assign)
+				default:
+					ok = false
+				}
+			default:
+				ok = false
+			}
+			return ok
+		})
+		if ok {
+			vars[id.Obj] = c
+		}
+		return true
+	})
+	return vars
+}
+
+// newClient returns the client of v3 of a Client of v2 that value makes, fiber.AcquireClient() or
+// &fiber.Client{...}. note is told when the client sent no User-Agent of its own, which a client
+// of v3 does.
+func (m *clientMigration) newClient(value ast.Expr, note func(bool)) (string, bool) {
+	if call, ok := value.(*ast.CallExpr); ok {
+		return m.client + ".New()", len(call.Args) == 0 && isPkgSelector(call.Fun, m.fiber, "AcquireClient")
+	}
+	unary, ok := value.(*ast.UnaryExpr)
+	if !ok || unary.Op != token.AND {
+		return "", false
+	}
+	lit, ok := unary.X.(*ast.CompositeLit)
+	if !ok || !isPkgSelector(lit.Type, m.fiber, "Client") {
+		return "", false
+	}
+	var text strings.Builder
+	text.WriteString(m.client + ".New()") //nolint:errcheck // strings.Builder.WriteString never fails
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			return "", false
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			return "", false
+		}
+		value := m.src.text(kv.Value)
+		switch key.Name {
+		case fieldUserAgent:
+			text.WriteString(".SetUserAgent(" + value + ")") //nolint:errcheck // strings.Builder.WriteString never fails
+		case fieldJSONEncoder:
+			text.WriteString(".SetJSONMarshal(" + value + ")") //nolint:errcheck // strings.Builder.WriteString never fails
+		case fieldJSONDecoder:
+			text.WriteString(".SetJSONUnmarshal(" + value + ")") //nolint:errcheck // strings.Builder.WriteString never fails
+		case "NoDefaultUserAgentHeader":
+			note(value != identFalse)
+		default:
+			return "", false
+		}
+	}
+	return text.String(), true
+}
+
+// commitAgent takes the edits and the notes of a migrated agent, and what it needs.
+func (m *clientMigration) commitAgent(tx *agentTx) {
+	m.src.edits = append(m.src.edits, tx.edits...)
+	tx.commitNotes()
+	m.commitTx(tx)
+	if tx.noBody() {
+		if target := noteTarget(m.parents, tx.av.creation); target != nil {
+			m.src.noteAbove(target, noBodyNote)
+		}
+	}
+}
+
+// commitTx takes what a migrated agent needs: imports, and the FormFile variables it sends.
+func (m *clientMigration) commitTx(tx *agentTx) {
+	m.needBase64 = m.needBase64 || tx.base64
+	m.needTLS = m.needTLS || tx.tls
+	m.needStrings = m.needStrings || tx.strs
+	m.needJSON = m.needJSON || tx.needJSON
+	m.needIO = m.needIO || tx.needIO
+	m.needClient = true
+	for _, obj := range tx.fileVars {
+		m.formFiles[obj].used = true
+	}
+}
+
+// jsonName returns the name of the package of JSON that the file imports, or json, the name of
+// encoding/json that the migration imports.
+func (m *clientMigration) jsonName() string {
+	for _, spec := range m.src.file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := packageNameOf(path)
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		if name == pkgJSON {
+			return name
+		}
+	}
+	return pkgJSON
+}
+
+// identNamesOf returns the words of text that may be identifiers.
+func identNamesOf(text string) map[string]bool {
+	names := map[string]bool{}
+	for _, w := range reWord.FindAllString(text, -1) {
+		names[w] = true
+	}
+	return names
+}
+
+var reWord = regexp.MustCompile(`[A-Za-z_]\w*`)
+
+// formFile is a FormFile variable of v2 that can be a File of the client package of v3: the
+// edits that make it one, taken only when an agent migrated sends it.
+type formFile struct {
+	edits        []textEdit
+	used, needIO bool
+}
+
+// formFileVars returns the FormFile variables of the file whose every use is understood: made
+// by fiber.AcquireFormFile, given a field name, a name or a content, released by a deferred
+// fiber.ReleaseFormFile, or given to FileData. A File of v3 is read as the request is sent, so
+// a release before it would take the file away.
+func (m *clientMigration) formFileVars() map[any]*formFile {
+	vars := map[any]*formFile{}
+	src := m.src
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || assign.Tok != token.DEFINE || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+			return true
+		}
+		id, ok := assign.Lhs[0].(*ast.Ident)
+		call, isCall := assign.Rhs[0].(*ast.CallExpr)
+		if !ok || id.Obj == nil || !isCall || len(call.Args) != 0 || !isPkgSelector(call.Fun, m.fiber, "AcquireFormFile") {
+			return true
+		}
+		ff := &formFile{}
+		edit := func(n ast.Node, text string) {
+			ff.edits = append(ff.edits, textEdit{start: src.offset(n.Pos()), end: src.offset(n.End()), text: text})
+		}
+		edit(call, m.client+".AcquireFile()")
+		ok = true
+		ast.Inspect(src.file, func(n ast.Node) bool {
+			u, isIdent := n.(*ast.Ident)
+			if !ok || !isIdent || u == id || u.Obj != id.Obj {
+				return ok
+			}
+			switch p := m.parents[u].(type) {
+			case *ast.CallExpr:
+				switch {
+				case isPkgSelector(p.Fun, m.fiber, "ReleaseFormFile") && len(p.Args) == 1:
+					if _, deferred := m.parents[p].(*ast.DeferStmt); !deferred {
+						ok = false
+						return false
+					}
+					edit(p.Fun, m.client+".ReleaseFile")
+				case slices.Contains(p.Args, ast.Expr(u)):
+					// an argument of FileData, which the agent migrates, or of nothing it knows
+					sel, isSel := p.Fun.(*ast.SelectorExpr)
+					ok = isSel && sel.Sel.Name == "FileData"
+				default:
+					ok = false
+				}
+			case *ast.SelectorExpr:
+				assignment, isAssign := m.parents[p].(*ast.AssignStmt)
+				if !isAssign || assignment.Tok != token.ASSIGN || len(assignment.Lhs) != 1 || assignment.Lhs[0] != p {
+					ok = false
+					return false
+				}
+				value := src.text(assignment.Rhs[0])
+				switch p.Sel.Name {
+				case "Fieldname":
+					edit(assignment, u.Name+".SetFieldName("+value+")")
+				case "Name":
+					edit(assignment, u.Name+".SetName("+value+")")
+				case "Content":
+					edit(assignment, u.Name+".SetReader(io.NopCloser(bytes.NewReader("+value+")))")
+					ff.needIO = true
+				default:
+					ok = false
+				}
+			default:
+				ok = false
+			}
+			return ok
+		})
+		if ok {
+			vars[id.Obj] = ff
+		}
+		return true
+	})
+	return vars
 }
 
 // clientPackageName returns client, or fiberclient for a file that already has a name
@@ -207,8 +614,13 @@ func clientPackageName(src *sourceEdits) string {
 type agentVar struct {
 	ident    *ast.Ident
 	stmt     ast.Stmt
-	creation *ast.CallExpr // fiber.Get(url) or fiber.AcquireAgent()
+	creation *ast.CallExpr // fiber.Get(url) or fiber.AcquireAgent(), or nil for a parameter
 	rhs      ast.Expr      // the creation, with the options called on it
+	// fieldUses are the uses of an agent that a field holds, in one function
+	fieldUses []ast.Expr
+	// typed is set for a parameter or a field of the type of the agent of v2: the types of
+	// the file follow it to v3
+	typed bool
 }
 
 // agentVars returns the variables of the file that are given an agent where they are
@@ -253,7 +665,93 @@ func (m *clientMigration) agentVars() []agentVar {
 		vars = append(vars, agentVar{ident: ident, stmt: stmt, creation: creation, rhs: rhs})
 		return true
 	})
+	return append(vars, m.typedAgentVars()...)
+}
+
+// typedAgentVars returns the agents of the parameters of the type of the agent of v2, and of the
+// fields of that type, one for each function and the variable whose field it is.
+func (m *clientMigration) typedAgentVars() []agentVar {
+	var vars []agentVar
+	fields := map[string]bool{}
+	ast.Inspect(m.src.file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncType:
+			if n.Params == nil {
+				return true
+			}
+			for _, p := range n.Params.List {
+				if m.isAgentType(p.Type) {
+					for _, name := range p.Names {
+						if name.Name != "_" && name.Obj != nil {
+							vars = append(vars, agentVar{ident: name, typed: true})
+						}
+					}
+				}
+			}
+		case *ast.StructType:
+			for _, f := range n.Fields.List {
+				if m.isAgentType(f.Type) {
+					for _, name := range f.Names {
+						fields[name.Name] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	if len(fields) == 0 {
+		return vars
+	}
+	for _, decl := range m.src.file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		type key struct {
+			obj   any
+			field string
+		}
+		byKey := map[key]*agentVar{}
+		var order []key
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || !fields[sel.Sel.Name] {
+				return true
+			}
+			x, ok := sel.X.(*ast.Ident)
+			if !ok || x.Obj == nil {
+				return true
+			}
+			k := key{x.Obj, sel.Sel.Name}
+			av := byKey[k]
+			if av == nil {
+				av = &agentVar{typed: true}
+				byKey[k] = av
+				order = append(order, k)
+			}
+			// the field given an agent made here
+			if assign, ok := m.parents[sel].(*ast.AssignStmt); ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 &&
+				assign.Lhs[0] == sel && len(assign.Rhs) == 1 {
+				root, elems := m.flatten(assign.Rhs[0])
+				if creation, ok := root.(*ast.CallExpr); ok && m.isCreation(creation) && !hasResult(elems) && av.creation == nil {
+					av.creation, av.rhs, av.stmt = creation, assign.Rhs[0], assign
+					return false
+				}
+			}
+			av.fieldUses = append(av.fieldUses, sel)
+			return false
+		})
+		for _, k := range order {
+			vars = append(vars, *byKey[k])
+		}
+	}
 	return vars
+}
+
+// isAgentType reports whether e is the type of an agent of v2, *fiber.Agent.
+func (m *clientMigration) isAgentType(e ast.Expr) bool {
+	star, ok := e.(*ast.StarExpr)
+	return ok && isPkgSelector(star.X, m.fiber, "Agent")
 }
 
 // isCreation reports whether call makes an agent: fiber.Get(url) and the functions of the
@@ -263,13 +761,37 @@ func (m *clientMigration) isCreation(call *ast.CallExpr) bool {
 	if !ok {
 		return false
 	}
-	if id, ok := sel.X.(*ast.Ident); !ok || id.Name != m.fiber || id.Obj != nil {
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if m.clientOf(call) != nil {
+		return true
+	}
+	if id.Name != m.fiber || id.Obj != nil {
 		return false
 	}
 	if _, ok := agentMethods[sel.Sel.Name]; ok {
 		return len(call.Args) == 1 && call.Ellipsis == token.NoPos
 	}
 	return sel.Sel.Name == "AcquireAgent" && len(call.Args) == 0
+}
+
+// clientOf returns the Client variable whose agent call makes, c.Get(url) and the methods of the
+// other methods, or nil.
+func (m *clientMigration) clientOf(call *ast.CallExpr) *clientVar {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || len(call.Args) != 1 || call.Ellipsis != token.NoPos {
+		return nil
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok || id.Obj == nil {
+		return nil
+	}
+	if _, ok := agentMethods[sel.Sel.Name]; !ok {
+		return nil
+	}
+	return m.clients[id.Obj]
 }
 
 // chainElem is one call in a chain of calls on an agent or its request: a method of the
@@ -324,11 +846,20 @@ type agentTx struct {
 	m     *clientMigration
 	notes map[ast.Node][]string // the notes to put above statements
 	cur   ast.Node              // the statement being migrated, for notes
-	av    agentVar
-	url   string // the URL last given to the request, for QueryString
+	edits []textEdit
+	// fileVars are the FormFile variables whose files the agent sends
+	fileVars []any
+	url      string // the URL last given to the request, for QueryString
 	// method is the method of the request, as far as the migration can tell, "?" when it cannot
 	method string
-	edits  []textEdit
+	// rawJSON is the value of a JSON body that goes as a raw body, which marshal marshals as the
+	// request is sent: v3 sets the headers of a JSON body of its own
+	rawJSON, marshal string
+	jsonEncoder      string // the JSONEncoder of v2 given so far
+	response         string // the Response of v2 that the response is copied to
+	stream           string // the reader of the body that v2 streamed
+	keep             string // the statement that takes the place of an option that goes
+	av               agentVar
 
 	results int
 	// files counts the files given before the multipart form of the agent
@@ -340,6 +871,16 @@ type agentTx struct {
 	// multipart is set when the agent writes a multipart form, which the files given before
 	// it go in, and multipartDone once it is written
 	multipart, multipartDone bool
+	// reuse is set when the agent may send its request more than once
+	reuse bool
+	// jsonRaw is set when a JSON body goes as a raw body
+	jsonRaw          bool
+	needJSON, needIO bool
+	// escaped is set when the agent is handed on: returned, given to a function or a field
+	escaped bool
+	// fromClient is set for an agent made by a Client variable: its request is one of the
+	// client, which takes no setting of the client
+	fromClient bool
 	// octetStream sets the Content-Type v2 sent with a body that had none
 	octetStream bool
 	base64      bool
@@ -385,15 +926,26 @@ func (tx *agentTx) deleteStmt(stmt ast.Stmt) {
 
 // run migrates the agent and reports whether every use of it was understood.
 func (tx *agentTx) run() bool {
-	if !tx.creation() {
+	if tx.av.creation != nil && !tx.creation() {
 		return false
 	}
-	for _, u := range tx.uses(tx.av.ident) {
+	uses := tx.av.fieldUses
+	if tx.av.ident != nil {
+		for _, u := range tx.uses(tx.av.ident) {
+			uses = append(uses, u)
+		}
+	}
+	for _, u := range uses {
 		if !tx.use(u) {
 			return false
 		}
 	}
-	return tx.results == 1
+	// an agent made elsewhere, or handed on, sends its request where it is
+	if tx.av.creation == nil || tx.escaped {
+		return true
+	}
+	// an agent of v2 sent its request once, unless Reuse kept it for more
+	return tx.results == 1 || (tx.reuse && tx.results > 1)
 }
 
 // uses returns the identifiers of the file that stand for the variable declared by id, but
@@ -411,6 +963,9 @@ func (tx *agentTx) uses(id *ast.Ident) []*ast.Ident {
 
 // creation turns the making of the agent into the making of a request.
 func (tx *agentTx) creation() bool {
+	if tx.av.stmt == nil {
+		return false
+	}
 	tx.cur = tx.av.stmt
 	_, elems := tx.m.flatten(tx.av.rhs)
 	text, ok := tx.newRequest(tx.av.creation, elems)
@@ -425,6 +980,8 @@ func (tx *agentTx) creation() bool {
 // agent and the options called on it: the settings of the client first, then those of the
 // request.
 func (tx *agentTx) newRequest(creation *ast.CallExpr, elems []chainElem) (string, bool) {
+	tx.keep = ""
+	defer func() { tx.keep = "" }()
 	var clientPart, requestPart strings.Builder
 	sel := creation.Fun.(*ast.SelectorExpr) //nolint:errcheck,forcetypeassert // isCreation checked it
 	if method, ok := agentMethods[sel.Sel.Name]; ok {
@@ -434,7 +991,7 @@ func (tx *agentTx) newRequest(creation *ast.CallExpr, elems []chainElem) (string
 	}
 	for _, e := range elems {
 		level, text, ok := tx.option(e)
-		if !ok {
+		if !ok || tx.keep != "" {
 			return "", false
 		}
 		if level == levelClient {
@@ -443,12 +1000,21 @@ func (tx *agentTx) newRequest(creation *ast.CallExpr, elems []chainElem) (string
 			requestPart.WriteString(text) //nolint:errcheck // strings.Builder.WriteString never fails
 		}
 	}
+	if tx.m.clientOf(creation) != nil {
+		// a request of a client of the app, whose settings are those of all its requests
+		tx.fromClient = true
+		if clientPart.Len() > 0 {
+			return "", false
+		}
+		return tx.m.src.text(sel.X) + ".R()" + requestPart.String(), true
+	}
 	return tx.m.client + ".New()" + clientPart.String() + ".R()" + requestPart.String(), true
 }
 
 // use migrates one use of the agent, or of a variable that holds its request.
-func (tx *agentTx) use(u *ast.Ident) bool {
+func (tx *agentTx) use(u ast.Expr) bool {
 	m := tx.m
+	base := m.src.text(u)
 	top, elems := tx.chainFrom(u)
 	parent := m.parents[top]
 
@@ -463,7 +1029,29 @@ func (tx *agentTx) use(u *ast.Ident) bool {
 		if sel, ok := parent.(*ast.SelectorExpr); ok && sel.X == top && sel.Sel.Name == "Name" {
 			assign, ok := m.parents[sel].(*ast.AssignStmt)
 			if ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 && assign.Lhs[0] == sel {
-				tx.replace(assign, u.Name+".SetUserAgent("+m.src.text(assign.Rhs[0])+")")
+				tx.replace(assign, base+".SetUserAgent("+m.src.text(assign.Rhs[0])+")")
+				return true
+			}
+		}
+		// the agent handed on: returned, given to a function, to a field or to a variable, whose
+		// types follow it to v3
+		switch p := parent.(type) {
+		case *ast.ReturnStmt:
+			tx.escaped = true
+			return true
+		case *ast.CallExpr:
+			if slices.Contains(p.Args, top) {
+				tx.escaped = true
+				return true
+			}
+		case *ast.AssignStmt:
+			if p.Tok == token.ASSIGN && len(p.Lhs) == 1 && len(p.Rhs) == 1 && p.Rhs[0] == top {
+				tx.escaped = true
+				return true
+			}
+		case *ast.KeyValueExpr:
+			if p.Value == top {
+				tx.escaped = true
 				return true
 			}
 		}
@@ -482,7 +1070,7 @@ func (tx *agentTx) use(u *ast.Ident) bool {
 			if !ok || req.Obj == nil {
 				return false
 			}
-			tx.replace(top, u.Name)
+			tx.replace(top, base)
 			for _, ru := range tx.uses(req) {
 				if !tx.use(ru) {
 					return false
@@ -491,19 +1079,19 @@ func (tx *agentTx) use(u *ast.Ident) bool {
 			return true
 		}
 		// a.Request().Header.Set(k, v) and the like.
-		return tx.statement(u.Name, elems[1:], top, parent)
+		return tx.statement(base, elems[1:], top, parent)
 	case elems[len(elems)-1].name == "Parse" && len(elems) == 1:
 		return tx.parse(top, parent)
 	case isResult(elems[len(elems)-1].name):
-		return tx.result(u.Name, elems, top)
+		return tx.result(base, elems, top)
 	default:
-		return tx.statement(u.Name, elems, top, parent)
+		return tx.statement(base, elems, top, parent)
 	}
 }
 
 // chainFrom climbs from u through the calls made on it, and on what they return.
-func (tx *agentTx) chainFrom(u *ast.Ident) (ast.Expr, []chainElem) {
-	var top ast.Expr = u
+func (tx *agentTx) chainFrom(u ast.Expr) (ast.Expr, []chainElem) {
+	top := u
 	for {
 		sel, ok := tx.m.parents[top].(*ast.SelectorExpr)
 		if !ok || sel.X != top {
@@ -535,15 +1123,48 @@ func (tx *agentTx) statement(base string, elems []chainElem, top ast.Expr, paren
 		return false
 	}
 	tx.cur = stmt
+	if len(elems) == 1 && elems[0].name == "MultipartForm" && len(elems[0].call.Args) == 1 {
+		if id, isIdent := elems[0].call.Args[0].(*ast.Ident); !isIdent || id.Name != identNil {
+			return tx.multipartFields(base, elems[0].call.Args[0], top)
+		}
+	}
+	tx.keep = ""
 	text, ok := tx.chain(base, elems)
 	if !ok {
 		return false
 	}
-	if text == base {
-		tx.deleteStmt(stmt)
-		return true
+	if tx.fromClient && strings.Contains(text, ".Client()") {
+		return false
 	}
-	tx.replace(top, text)
+	switch {
+	case text == base && tx.keep != "":
+		tx.replace(top, tx.keep)
+	case text == base:
+		tx.deleteStmt(stmt)
+	default:
+		tx.replace(top, text)
+	}
+	tx.keep = ""
+	return true
+}
+
+// multipartFields migrates MultipartForm(args) of v2, which wrote the fields of args and the
+// files given before it in a multipart form: the request adds the fields to its form, which v3
+// sends as a multipart form with the files. Without a file, v3 sends them as a form of its own.
+func (tx *agentTx) multipartFields(base string, args, top ast.Expr) bool {
+	tx.sawMultipart = true
+	if !tx.probing && tx.multipartDone {
+		return false
+	}
+	if !tx.probing && tx.files == 0 {
+		tx.note(fieldsNote)
+	}
+	tx.multipartDone = true
+	tx.sawBody = true
+	text := tx.m.src.text(args) + " " + base
+	k, v := unusedName(text, "k", "key", "name"), unusedName(text, "v", "val", "value")
+	tx.replace(top, fmt.Sprintf("%s.VisitAll(func(%s, %s []byte) {\n%s.AddFormData(string(%s), string(%s))\n})",
+		tx.operand(args), k, v, base, k, v))
 	return true
 }
 
@@ -646,11 +1267,15 @@ func (tx *agentTx) parseThenCheck(assign *ast.AssignStmt) bool {
 func (tx *agentTx) result(base string, elems []chainElem, top ast.Expr) bool {
 	tx.cur = noteTarget(tx.m.parents, top)
 	last := elems[len(elems)-1]
+	tx.keep = ""
 	req, ok := tx.chain(base, elems[:len(elems)-1])
-	if !ok || strings.Contains(req, ".Client()") {
+	if !ok || strings.Contains(req, ".Client()") || tx.keep != "" {
 		return false
 	}
-	text, ok := tx.m.sendFunc(req, last, top)
+	if tx.stream != "" {
+		tx.note(streamNote)
+	}
+	text, ok := tx.m.sendFunc(req, last, top, tx.extras())
 	if !ok {
 		return false
 	}
@@ -659,15 +1284,70 @@ func (tx *agentTx) result(base string, elems []chainElem, top ast.Expr) bool {
 	return true
 }
 
+// sendExtras is what the function that sends a request does besides: a body it makes first,
+// from a JSON value or a stream of v2, and a response of v2 it copies the response to.
+type sendExtras struct {
+	json, marshal string
+	stream        string
+	response      string
+}
+
+// extras returns what the function that sends the request of the agent does besides, and notes
+// the imports it needs.
+func (tx *agentTx) extras() sendExtras {
+	x := sendExtras{json: tx.rawJSON, stream: tx.stream, response: tx.response}
+	if x.json != "" {
+		x.marshal = tx.marshal
+		if x.marshal == "" {
+			x.marshal = tx.m.jsonName() + ".Marshal"
+			tx.needJSON = true
+		}
+	}
+	if x.stream != "" {
+		tx.needIO = true
+	}
+	return x
+}
+
 // sendFunc returns the function, called in place, that sends the request req and returns
 // what the result call of v2 did.
-func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr) (string, bool) {
+func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr, x sendExtras) (string, bool) {
 	taken := identNames(top)
+	for _, text := range []string{x.json, x.marshal, x.stream, x.response} {
+		for name := range identNamesOf(text) {
+			taken[name] = true
+		}
+	}
+	// the body made first goes in a variable that the response body does not take
+	reqBody := ""
+	if x.json != "" || x.stream != "" {
+		reqBody = freshName("body", taken)
+	}
 	resp, errName := freshName("resp", taken), freshName("err", taken)
 	indent := m.src.lineIndent(top)
 	var b strings.Builder
 	line := func(depth int, format string, args ...any) {
 		fmt.Fprintf(&b, "%s%s%s\n", indent, strings.Repeat("\t", depth), fmt.Sprintf(format, args...))
+	}
+	// before goes first in the function, and after once the response is there
+	before := func(zero string) {
+		switch {
+		case x.json != "":
+			line(1, "%s, %s := %s(%s)", reqBody, errName, x.marshal, x.json)
+		case x.stream != "":
+			line(1, "%s, %s := io.ReadAll(%s)", reqBody, errName, x.stream)
+		default:
+			return
+		}
+		line(1, "if %s != nil {", errName)
+		line(2, "return 0, %s, []error{%s}", zero, errName)
+		line(1, "}")
+		req += ".SetRawBody(" + reqBody + ")"
+	}
+	after := func() {
+		if x.response != "" {
+			line(1, "%s.RawResponse.CopyTo(%s)", resp, x.response)
+		}
 	}
 	switch last.name {
 	case resultBytes, resultString:
@@ -679,11 +1359,13 @@ func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr) (st
 			typ, zero, value = "string", `""`, fmt.Sprintf("string(%s.Body())", resp)
 		}
 		fmt.Fprintf(&b, "func() (int, %s, []error) {\n", typ)
+		before(zero)
 		line(1, "%s, %s := %s.Send()", resp, errName, req)
 		line(1, "if %s != nil {", errName)
 		line(2, "return 0, %s, []error{%s}", zero, errName)
 		line(1, "}")
 		line(1, "defer %s.Close()", resp)
+		after()
 		line(1, "return %s.StatusCode(), %s, nil", resp, value)
 	case resultStruct:
 		if len(last.call.Args) != 1 || last.call.Ellipsis != token.NoPos {
@@ -691,11 +1373,13 @@ func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr) (st
 		}
 		body := freshName("body", taken)
 		b.WriteString("func() (int, []byte, []error) {\n") //nolint:errcheck // strings.Builder.WriteString never fails
+		before("nil")
 		line(1, "%s, %s := %s.Send()", resp, errName, req)
 		line(1, "if %s != nil {", errName)
 		line(2, "return 0, nil, []error{%s}", errName)
 		line(1, "}")
 		line(1, "defer %s.Close()", resp)
+		after()
 		line(1, "%s := append([]byte(nil), %s.Body()...)", body, resp)
 		line(1, "if %s := %s.JSON(%s); %s != nil {", errName, resp, m.src.text(last.call.Args[0]), errName)
 		line(2, "return %s.StatusCode(), %s, []error{%s}", resp, body, errName)
@@ -758,9 +1442,23 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		return levelRequest, ".SetTimeout(" + text(0) + ")", true
 	case e.name == "MaxRedirectsCount" && n == 1:
 		return levelRequest, ".SetMaxRedirects(" + text(0) + ")", true
-	case e.name == "JSON" && n == 1:
+	case e.name == "JSON" && (n == 1 || n == 2):
 		tx.sawJSON = true
 		tx.sawBody = true
+		if n == 2 || tx.jsonRaw {
+			// a JSON body with headers of its own: v2 marshaled it with its encoder then
+			if tx.stream != "" || tx.rawJSON != "" {
+				return 0, "", false
+			}
+			tx.rawJSON = text(0)
+			tx.marshal = tx.jsonEncoder
+			ctype := `"application/json"`
+			if n == 2 {
+				ctype = text(1)
+			}
+			tx.sawContentType = true
+			return levelRequest, `.SetHeader("Content-Type", ` + ctype + ")", true
+		}
 		tx.note(jsonAcceptNote)
 		return levelRequest, ".SetJSON(" + text(0) + ")", true
 	case e.name == "XML" && n == 1:
@@ -787,7 +1485,12 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		// v2 sends a file in the multipart form that MultipartForm writes after it, and no
 		// other: v3 sends every file
 		if !tx.probing && (!tx.multipart || tx.multipartDone) {
-			return 0, "", false
+			argTexts := make([]string, 0, n)
+			for i := range args {
+				argTexts = append(argTexts, text(i))
+			}
+			tx.note(fmt.Sprintf(unsentNote, e.name+"("+strings.Join(argTexts, ", ")+")"))
+			return levelRequest, "", true
 		}
 		files := make([]string, 0, (n+1)/2)
 		if e.name == "SendFile" {
@@ -807,8 +1510,11 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 			return 0, "", false
 		}
 		tx.sawMultipart = true
-		if !tx.probing && (tx.files == 0 || tx.multipartDone) {
+		if !tx.probing && tx.multipartDone {
 			return 0, "", false
+		}
+		if !tx.probing && tx.files == 0 {
+			tx.note(emptyMultipartNote)
 		}
 		tx.multipartDone = true
 		return levelRequest, "", true
@@ -850,15 +1556,60 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 	case e.name == "ConnectionClose" && n == 0:
 		return levelRequest, `.SetHeader("Connection", "close")`, true
 	case e.name == "Reuse" && n == 0:
+		tx.reuse = true
 		return levelRequest, "", true
-	case e.name == "Debug" && n == 0:
+	case e.name == "Debug" && n <= 1:
+		if n == 1 {
+			tx.note(fmt.Sprintf(debugNote, text(0)))
+		}
 		return levelClient, ".Debug()", true
+	case (e.name == "Host" || e.name == "HostBytes") && n == 1:
+		// v3 sends the host of the URL, unless the raw request takes the one of its header
+		host := text(0)
+		if e.name == "HostBytes" {
+			host = tx.bytesString(args[0])
+		}
+		r := unusedName(host, "r", "req", "hostReq")
+		return levelClient, fmt.Sprintf(".AddFinalRequestHook(func(_ *%[1]s.Client, %[2]s *%[1]s.Request) error {\n%[2]s.RawRequest.UseHostHeader = true\n%[2]s.RawRequest.Header.SetHost(%[3]s)\nreturn nil\n})",
+			tx.m.client, r, host), true
+	case e.name == "RetryIf" && n == 1:
+		tx.note(retryNote)
+		tx.keep = "_ = " + text(0)
+		return levelRequest, "", true
+	case e.name == "Dest" && n == 1:
+		// the body of v3 is a slice of its own; the buffer stays in use
+		tx.keep = "_ = " + text(0)
+		return levelRequest, "", true
+	case e.name == "SetResponse" && n == 1:
+		tx.response = text(0)
+		return levelRequest, "", true
+	case e.name == "BodyStream" && n == 2:
+		if tx.stream != "" || tx.rawJSON != "" {
+			return 0, "", false
+		}
+		tx.stream = text(0)
+		tx.sawRawBody, tx.sawBody = true, true
+		return levelRequest, tx.octetStreamHeader(), true
+	case e.name == "FileData" && n > 0:
+		files := make([]string, 0, n)
+		for _, arg := range args {
+			id, ok := arg.(*ast.Ident)
+			if !ok || id.Obj == nil || tx.m.formFiles[id.Obj] == nil || (!tx.probing && tx.multipartDone) {
+				return 0, "", false
+			}
+			files = append(files, id.Name)
+			tx.fileVars = append(tx.fileVars, id.Obj)
+		}
+		tx.files += n
+		tx.sawBody = true
+		return levelRequest, ".AddFiles(" + strings.Join(files, ", ") + ")", true
 	case e.name == "TLSConfig" && n == 1:
 		return levelClient, ".SetTLSConfig(" + text(0) + ")", true
 	case e.name == "InsecureSkipVerify" && n == 0:
 		tx.tls = true
 		return levelClient, ".SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true})", true
 	case e.name == "JSONEncoder" && n == 1:
+		tx.jsonEncoder = text(0)
 		return levelClient, ".SetJSONMarshal(" + text(0) + ")", true
 	case e.name == "JSONDecoder" && n == 1:
 		return levelClient, ".SetJSONUnmarshal(" + text(0) + ")", true
@@ -1069,28 +1820,34 @@ func (m *clientMigration) anonymousChains(handled map[*ast.CallExpr]bool) {
 			return true
 		}
 		probe := &agentTx{m: m, probing: true}
-		if _, ok := probe.newRequest(creation, elems[:len(elems)-1]); !ok || (probe.sawJSON && probe.sawAccept) {
+		if _, ok := probe.newRequest(creation, elems[:len(elems)-1]); !ok {
 			return true
 		}
-		tx := &agentTx{m: m, cur: noteTarget(m.parents, call), octetStream: probe.sawRawBody && !probe.sawContentType, multipart: probe.sawMultipart}
+		tx := &agentTx{
+			m: m, cur: noteTarget(m.parents, call), octetStream: probe.sawRawBody && !probe.sawContentType,
+			multipart: probe.sawMultipart, jsonRaw: probe.sawJSON && probe.sawAccept,
+		}
 		req, ok := tx.newRequest(creation, elems[:len(elems)-1])
 		if !ok {
 			return true
 		}
-		text, ok := m.sendFunc(req, elems[len(elems)-1], call)
+		if tx.stream != "" {
+			tx.note(streamNote)
+		}
+		text, ok := m.sendFunc(req, elems[len(elems)-1], call, tx.extras())
 		if !ok {
 			return true
 		}
-		m.src.replace(call, text)
+		tx.replace(call, text)
 		if tx.noBody() {
 			tx.note(noBodyNote)
 		}
-		tx.commitNotes()
-		m.needClient = true
-		m.needBase64 = m.needBase64 || tx.base64
-		m.needTLS = m.needTLS || tx.tls
-		m.needStrings = m.needStrings || tx.strs
 		handled[creation] = true
+		if c := m.clientOf(creation); c != nil {
+			c.done(tx, true, true)
+			return false
+		}
+		m.commitChain(tx)
 		return false
 	})
 }
