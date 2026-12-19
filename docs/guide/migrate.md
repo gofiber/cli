@@ -58,8 +58,10 @@ never moves a module to an older release than the project requires. For gofiber/
 the latest release is the newest one whose `go.mod` requires no module of gofiber/storage
 that the Go module proxy lacks: some releases require a version of its `testhelpers` that
 was never published, which `go mod tidy` cannot resolve. The run lists the releases it
-skipped. A version typed at the prompt for contrib, or a commit pinned with `@<commit>`,
-goes in as it is.
+skipped. A version typed at the prompt for contrib goes in as it is, and so does a commit
+pinned with `@<commit>`, as the version that the Go module proxy gives it. A module that
+the commit does not hold at the major the project uses stays as it is, with a line that
+says why.
 
 The standalone jwt middleware of v2, `github.com/gofiber/jwt`, moves to the jwt middleware
 of contrib, which gives a token of golang-jwt v5 where the standalone one gave one of v4. In
