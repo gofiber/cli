@@ -98,9 +98,10 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 				return fmt.Sprintf(r.format, args...)
 			})
 		}
-		return migrateCustomLoggers(content, func(pkg, typ string) typeMembers {
+		membersOf := func(pkg, typ string) typeMembers {
 			return members[packageKey(filepath.Dir(rel), pkg)][typ]
-		})
+		}
+		return wrapLoggers(migrateCustomLoggers(content, membersOf), membersOf)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate logger generics: %w", err)
@@ -181,6 +182,18 @@ func migrateCustomLoggers(content string, members func(pkg, typ string) typeMemb
 		switch {
 		case m.getter:
 			// the method is there
+		case m.field && typ != "" && !strings.ContainsAny(src.text(recv.Type), "[]"):
+			// an adapter that embeds the logger has the method, and stands for it where it is an
+			// AllLogger
+			end := lineEnd(content, src.offset(fn.End()))
+			text := fmt.Sprintf("\n// %[1]s is a %[2]s as an AllLogger of v3, whose method Logger the field Logger of %[2]s rules out.\n"+
+				"type %[1]s struct{ *%[2]s }\n\n"+
+				"// Logger returns the logger, for the AllLogger of v3.\n"+
+				"func (l %[1]s) Logger() any { return l.%[2]s }\n", loggerAdapter(typ), typ)
+			if !strings.HasSuffix(content[:end], "\n") {
+				text = "\n" + text
+			}
+			src.edits = append(src.edits, textEdit{start: end, end: end, text: text})
 		case m.field:
 			src.noteAbove(fn, fmt.Sprintf(customLoggerNote, typ, method, "field"))
 		case m.method:
@@ -194,6 +207,70 @@ func migrateCustomLoggers(content string, members func(pkg, typ string) typeMemb
 			src.edits = append(src.edits, textEdit{start: end, end: end, text: text})
 		}
 	}
+	return src.apply()
+}
+
+// loggerAdapter returns the name of the adapter of a logger of the app whose field Logger rules out
+// the method Logger.
+func loggerAdapter(typ string) string {
+	return typ + "V3"
+}
+
+// wrapLoggers puts a logger of the app whose field Logger rules out the method Logger in its
+// adapter where it is an AllLogger: the value of a variable of the type AllLogger, or the
+// argument of SetLogger.
+func wrapLoggers(content string, members func(pkg, typ string) typeMembers) string {
+	if !strings.Contains(content, "AllLogger") && !strings.Contains(content, "SetLogger") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	logName := src.importName(fiberLogPath)
+	if logName == "" {
+		return content
+	}
+	pkg := src.file.Name.Name
+	wrap := func(e ast.Expr) {
+		lit := e
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			lit = u.X
+		}
+		cl, ok := lit.(*ast.CompositeLit)
+		if !ok {
+			return
+		}
+		typ, ok := cl.Type.(*ast.Ident)
+		if !ok {
+			return
+		}
+		if m := members(pkg, typ.Name); !m.field || !m.logger || m.getter {
+			return
+		}
+		src.replace(e, loggerAdapter(typ.Name)+"{&"+src.text(cl)+"}")
+	}
+	isLogType := func(e ast.Expr, name string) bool {
+		if idx, ok := e.(*ast.IndexExpr); ok {
+			e = idx.X
+		}
+		return isPkgSelector(e, logName, name)
+	}
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.ValueSpec:
+			if n.Type != nil && isLogType(n.Type, "AllLogger") {
+				for _, v := range n.Values {
+					wrap(v)
+				}
+			}
+		case *ast.CallExpr:
+			if isLogType(n.Fun, "SetLogger") && len(n.Args) == 1 {
+				wrap(n.Args[0])
+			}
+		}
+		return true
+	})
 	return src.apply()
 }
 
@@ -233,6 +310,9 @@ type typeMembers struct {
 	field  bool // a field named Logger, embedded or not
 	method bool // a method named Logger
 	getter bool // the method takes nothing and returns one value, as the Logger() T of v3
+	// logger is set for a logger of the app: a type with a method WithContext that returns a
+	// CommonLogger
+	logger bool
 }
 
 // packageKey names a package of the app: its directory, relative to cwd, and its name, as a
@@ -253,7 +333,7 @@ func loggerMembers(cwd string) (map[string]map[string]typeMembers, error) {
 		members[pkg][typ] = m
 	}
 	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
-		if !strings.Contains(content, "Logger") {
+		if !strings.Contains(content, "Logger") && !strings.Contains(content, "WithContext") {
 			return content
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.SkipObjectResolution)
@@ -280,14 +360,23 @@ func loggerMembers(cwd string) (map[string]map[string]typeMembers, error) {
 					}
 				}
 			case *ast.FuncDecl:
-				if d.Recv == nil || len(d.Recv.List) != 1 || d.Name.Name != "Logger" {
+				if d.Recv == nil || len(d.Recv.List) != 1 {
 					continue
 				}
-				getter := d.Type.Params.NumFields() == 0 && d.Type.Results.NumFields() == 1
-				set(pkg, baseTypeName(d.Recv.List[0].Type), func(m *typeMembers) {
-					m.method = true
-					m.getter = m.getter || getter
-				})
+				switch d.Name.Name {
+				case "Logger":
+					getter := d.Type.Params.NumFields() == 0 && d.Type.Results.NumFields() == 1
+					set(pkg, baseTypeName(d.Recv.List[0].Type), func(m *typeMembers) {
+						m.method = true
+						m.getter = m.getter || getter
+					})
+				case "WithContext":
+					if d.Type.Results.NumFields() == 1 {
+						if sel, ok := d.Type.Results.List[0].Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "CommonLogger" {
+							set(pkg, baseTypeName(d.Recv.List[0].Type), func(m *typeMembers) { m.logger = true })
+						}
+					}
+				}
 			}
 		}
 		return content
