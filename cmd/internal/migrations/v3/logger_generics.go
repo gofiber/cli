@@ -653,10 +653,12 @@ func loggerMembers(cwd string) (*loggerIndex, error) {
 		update(&m)
 		members[pkg][typ] = m
 	}
-	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+	// The files that the filters of the migration leave out count too: a member of a type
+	// may be declared in any file of its package.
+	if err := internal.ReadGoFiles(cwd, func(rel, content string) {
 		file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.SkipObjectResolution)
 		if err != nil {
-			return content
+			return
 		}
 		dir := filepath.Dir(rel)
 		pkg := packageKey(dir, file.Name.Name)
@@ -721,7 +723,6 @@ func loggerMembers(cwd string) (*loggerIndex, error) {
 				}
 			}
 		}
-		return content
 	}); err != nil {
 		return nil, fmt.Errorf("failed to find the members named Logger: %w", err)
 	}

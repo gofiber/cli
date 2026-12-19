@@ -171,3 +171,44 @@ func newApp() *fiber.App {
 		"\t// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)\n\treturn fiber.New(fiber.Config{})\n")
 	assert.NotContains(t, readFile(t, filepath.Join(dir, "main.go")), "ListenConfig")
 }
+
+// The members of the types of the app are known by every file of their package, left out or
+// not: a field Logger declared in a file left out still rules out the method Logger, and the
+// logger gets its adapter.
+func Test_FileFilters_LoggerMembers(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"types.go": `package main
+
+import stdlog "log"
+
+type myLogger struct {
+	*stdlog.Logger
+}
+`,
+		"main.go": `package main
+
+import (
+	"context"
+	stdlog "log"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return nil }
+
+func setup() {
+	log.SetLogger(&myLogger{stdlog.Default()})
+}
+`,
+	})
+	internal.SetFileFilters([]string{"main.go"}, nil)
+	defer internal.SetFileFilters(nil, nil)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateLoggerGenerics(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, filepath.Join(dir, "main.go"))
+	assert.Contains(t, content, "type myLoggerV3 struct{ *myLogger }")
+	assert.NotContains(t, content, "func (l *myLogger) Logger() any")
+}
