@@ -293,30 +293,63 @@ func (s *sourceEdits) ownsLine(e ast.Node) (start, end int, ok bool) {
 	return start, end + 1, true
 }
 
+// elementEdit says what becomes of an element of a composite literal: it goes when drop is
+// true, with note in its place when note is not "", and it stays otherwise, with text in
+// its place when text is not "".
+type elementEdit struct {
+	text, note string
+	drop       bool
+}
+
 // dropElements removes the elements of lit for which drop reports true, with the comma
 // and a line comment behind them. A non-empty note takes the place of its element: on the
 // element's line in a literal whose elements stand on lines of their own, above the line
 // of the literal otherwise. A literal left with neither elements nor notes is written as
 // {}, and one written on a single line has its kept elements joined anew.
 func (s *sourceEdits) dropElements(lit *ast.CompositeLit, drop func(i int) (bool, string)) {
+	s.editElements(lit, func(i int) elementEdit {
+		ok, note := drop(i)
+		return elementEdit{drop: ok, note: note}
+	})
+}
+
+// editElements changes the elements of lit as edit says: the elements that go are removed
+// as dropElements removes them, and an element that stays with a new text gets it in
+// place of its own.
+func (s *sourceEdits) editElements(lit *ast.CompositeLit, edit func(i int) elementEdit) {
 	type dropped struct {
 		note       string
 		start, end int
 		ownLine    bool
 	}
+	type swap struct {
+		e    ast.Expr
+		text string
+	}
 	var gone []dropped
 	var kept []string
+	var swaps []swap
 	ownLines, notes := true, false
 	for i, e := range lit.Elts {
-		ok, note := drop(i)
-		if !ok {
-			kept = append(kept, s.text(e))
+		ed := edit(i)
+		if !ed.drop {
+			text := s.text(e)
+			if ed.text != "" {
+				text = ed.text
+				swaps = append(swaps, swap{e: e, text: ed.text})
+			}
+			kept = append(kept, text)
 			continue
 		}
 		start, end, own := s.ownsLine(e)
 		ownLines = ownLines && own
-		notes = notes || note != ""
-		gone = append(gone, dropped{note: note, start: start, end: end, ownLine: own})
+		notes = notes || ed.note != ""
+		gone = append(gone, dropped{note: ed.note, start: start, end: end, ownLine: own})
+	}
+	if len(gone) == 0 || (ownLines && (len(kept) > 0 || notes)) {
+		for _, sw := range swaps {
+			s.replace(sw.e, sw.text)
+		}
 	}
 	if len(gone) == 0 {
 		return
