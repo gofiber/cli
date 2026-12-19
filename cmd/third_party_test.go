@@ -254,7 +254,7 @@ require github.com/gofiber/contrib/fiberzap v1.0.2
 	defer httpmock.DeactivateAndReset()
 
 	hash := "abcdef1234567890abcdef1234567890abcdef12"
-	commitURL := "https://api.github.com/repos/gofiber/contrib/v3/commits/" + hash
+	commitURL := "https://api.github.com/repos/gofiber/contrib/commits/" + hash
 	httpmock.RegisterResponder(http.MethodGet, commitURL,
 		httpmock.NewBytesResponder(http.StatusOK, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
 
@@ -273,8 +273,104 @@ require github.com/gofiber/contrib/fiberzap v1.0.2
 
 	gm, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
 	require.NoError(t, err)
-	assert.Contains(t, string(gm), "github.com/gofiber/contrib/v3/zap")
+	assert.Contains(t, string(gm), "require github.com/gofiber/contrib/v3/zap v1.1.1-0.20200102030405-abcdef123456\n")
 	assert.NotContains(t, string(gm), "github.com/gofiber/contrib/fiberzap")
+}
+
+// A version the user types goes in as it is, older than the one required or not; the default,
+// the latest release, never moves a module to an older release.
+func Test_refreshContrib_TypedVersion(t *testing.T) {
+	dir := t.TempDir()
+	mainSrc := `package main
+
+import (
+	_ "github.com/gofiber/contrib/v3/monitor"
+	_ "github.com/gofiber/contrib/v3/websocket"
+)
+
+func main(){}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600))
+	modSrc := `module test
+
+require (
+	github.com/gofiber/contrib/v3/monitor v1.2.0
+	github.com/gofiber/contrib/v3/websocket v1.3.0
+)
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0o600))
+
+	old := latestContribVersionFn
+	latestContribVersionFn = func(string) string { return "v1.1.0" }
+	defer func() { latestContribVersionFn = old }()
+
+	c := &cobra.Command{}
+	var buf bytes.Buffer
+	c.SetOut(&buf)
+	c.SetIn(strings.NewReader("1.0.0\n\n"))
+
+	changed, err := refreshContrib(c, dir, "")
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	gm, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, `module test
+
+require (
+	github.com/gofiber/contrib/v3/monitor v1.0.0
+	github.com/gofiber/contrib/v3/websocket v1.3.0
+)
+`, string(gm))
+}
+
+// A pinned commit goes in as it is: its pseudo-version builds on the latest release, whether go
+// mod tidy can resolve it or not, and nothing is skipped.
+func Test_refreshStorage_Hash(t *testing.T) {
+	dir := t.TempDir()
+	mainSrc := `package main
+
+import _ "github.com/gofiber/storage/mysql/v2"
+
+func main(){}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600))
+	modSrc := `module test
+
+require github.com/gofiber/storage/mysql/v2 v2.4.7
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0o600))
+
+	oldLatest, oldResolvable := latestStorageVersionFn, resolvableStorageVersionFn
+	latestStorageVersionFn = func(module, major string) string {
+		assert.Equal(t, "mysql", module)
+		assert.Equal(t, "v2", major)
+		return "v2.4.7"
+	}
+	resolvableStorageVersionFn = func(string, string) (string, []string) {
+		t.Fatal("a pinned commit needs no resolvable release")
+		return "", nil
+	}
+	defer func() { latestStorageVersionFn, resolvableStorageVersionFn = oldLatest, oldResolvable }()
+
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+	clearHTTPCache()
+	t.Cleanup(clearHTTPCache)
+	hash := "abcdef1234567890abcdef1234567890abcdef12"
+	httpmock.RegisterResponder(http.MethodGet, "https://api.github.com/repos/gofiber/storage/commits/"+hash,
+		httpmock.NewBytesResponder(http.StatusOK, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
+
+	c := &cobra.Command{}
+	var buf bytes.Buffer
+	c.SetOut(&buf)
+
+	changed, err := refreshStorage(c, dir, hash)
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	gm, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, "module test\n\nrequire github.com/gofiber/storage/mysql/v2 v2.4.8-0.20200102030405-abcdef123456\n", string(gm))
+	assert.NotContains(t, buf.String(), "Skipping")
 }
 
 func Test_refreshStorage(t *testing.T) {
@@ -291,9 +387,9 @@ require github.com/gofiber/storage/redis v1.0.0
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0o600))
 
-	old := latestStorageVersionFn
-	latestStorageVersionFn = func(string, string) (string, []string) { return "v2.3.4", nil }
-	defer func() { latestStorageVersionFn = old }()
+	old := resolvableStorageVersionFn
+	resolvableStorageVersionFn = func(string, string) (string, []string) { return "v2.3.4", nil }
+	defer func() { resolvableStorageVersionFn = old }()
 
 	c := &cobra.Command{}
 	var buf bytes.Buffer
@@ -388,14 +484,14 @@ exclude (
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0o600))
 
-	old := latestStorageVersionFn
-	latestStorageVersionFn = func(module, _ string) (string, []string) {
+	old := resolvableStorageVersionFn
+	resolvableStorageVersionFn = func(module, _ string) (string, []string) {
 		if module == "mysql" {
 			return "v2.2.0", []string{"Skipping github.com/gofiber/storage/mysql/v2 v2.4.7: it requires github.com/gofiber/storage/testhelpers/tck v1.0.0, which the Go module proxy does not have"}
 		}
 		return "v3.6.6", nil
 	}
-	defer func() { latestStorageVersionFn = old }()
+	defer func() { resolvableStorageVersionFn = old }()
 
 	c := &cobra.Command{}
 	var buf bytes.Buffer

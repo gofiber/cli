@@ -25,16 +25,18 @@ import (
 )
 
 var (
-	latestContribVersionFn  = latestContribVersion
-	latestStorageVersionFn  = latestStorageVersion
-	latestTemplateVersionFn = func(module, major string) string { return latestThirdPartyVersion("template", module, major) }
+	latestContribVersionFn     = latestContribVersion
+	latestStorageVersionFn     = func(module, major string) string { return latestThirdPartyVersion("storage", module, major) }
+	resolvableStorageVersionFn = latestStorageVersion
+	latestTemplateVersionFn    = func(module, major string) string { return latestThirdPartyVersion("template", module, major) }
 )
 
 const vendorDir = "vendor"
 
 const (
 	contribModulePrefix = "github.com/gofiber/contrib/v3/"
-	contribRepoPrefix   = "gofiber/contrib/v3"
+	// contribRepo is the repository of contrib on GitHub, the modules for v3 included
+	contribRepo = "gofiber/contrib"
 )
 
 func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
@@ -47,6 +49,8 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 	}
 
 	versions := make(map[string]string, len(modules))
+	// a version the user typed, or a pinned commit, goes in even when older than the one required
+	explicit := make(map[string]bool, len(modules))
 	seenModules := make(map[string]struct{}, len(modules))
 	if hash == "" {
 		reader := bufio.NewReader(cmd.InOrStdin())
@@ -66,6 +70,11 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 			v := strings.TrimSpace(line)
 			if v == "" {
 				v = latest
+			} else {
+				if !strings.HasPrefix(v, "v") && semver.IsValid("v"+v) {
+					v = "v" + v
+				}
+				explicit[targetModule] = true
 			}
 			if v != "" {
 				versions[targetModule] = v
@@ -86,11 +95,12 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 			if err != nil {
 				return false, fmt.Errorf("parse version: %w", err)
 			}
-			pv, err := pseudoVersionFromHash(contribRepoPrefix, base, hash)
+			pv, err := pseudoVersionFromHash(contribRepo, base, hash)
 			if err != nil {
 				return false, fmt.Errorf("pseudo version: %w", err)
 			}
-			versions[targetModule] = pv
+			versions[targetModule] = "v" + strings.TrimPrefix(pv, "v")
+			explicit[targetModule] = true
 		}
 	}
 	if len(versions) == 0 {
@@ -117,17 +127,17 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 	}
 
 	contribModule := regexp.MustCompile(`^github\.com/gofiber/contrib/(?:v\d+/)?([a-zA-Z0-9_]+)(?:/v\d+)?$`)
-	changedMod, err := updateGoModRequirements(cwd, func(path string) (string, string, bool) {
+	changedMod, err := updateGoModRequirements(cwd, func(path string) (requirementTarget, bool) {
 		m := contribModule.FindStringSubmatch(path)
 		if m == nil {
-			return "", "", false
+			return requirementTarget{}, false
 		}
 		mod := internal.NormalizeContribModule(m[1])
 		ver, ok := versions[mod]
 		if !ok {
-			return "", "", false
+			return requirementTarget{}, false
 		}
-		return contribModulePrefix + mod + majorPath(majorFromVersion(ver)), ver, true
+		return requirementTarget{path: contribModulePrefix + mod + majorPath(majorFromVersion(ver)), version: ver, explicit: explicit[mod]}, true
 	})
 	if err != nil {
 		return false, err
@@ -209,10 +219,13 @@ func majorPath(major string) string {
 	return "/" + major
 }
 
-// refreshThirdParty moves the modules of a repository of gofiber that the project uses to the
-// releases that latestFn returns, at the majors the project uses. latestFn also returns lines
-// that tell of the newer releases it skipped.
-func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latestFn func(string, string) (string, []string)) (bool, error) {
+// refreshThirdParty moves the modules of a repository of gofiber that the project uses, at the
+// majors it uses, to their latest releases: those of resolvableFn, which also returns lines that
+// tell of the newer releases it skipped, when there is one, or else those of latestFn. A pinned
+// commit goes in as it is, as a pseudo-version that builds on the release of latestFn.
+func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string,
+	latestFn func(string, string) string, resolvableFn func(string, string) (string, []string),
+) (bool, error) {
 	modules, err := findThirdPartyModules(cwd, repo)
 	if err != nil {
 		return false, fmt.Errorf("find modules: %w", err)
@@ -223,15 +236,12 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latest
 
 	versions := make(map[string]string, len(modules))
 	for _, mod := range slices.Sorted(maps.Keys(modules)) {
-		latest, skipped := latestFn(mod, modules[mod])
-		for _, line := range skipped {
-			cmd.Println(line)
-		}
-		if latest == "" {
-			continue
-		}
-		ver := latest
+		major := modules[mod]
 		if hash != "" {
+			latest := latestFn(mod, major)
+			if latest == "" {
+				continue
+			}
 			base, err := mmsemver.NewVersion(strings.TrimPrefix(latest, "v"))
 			if err != nil {
 				return false, fmt.Errorf("parse version: %w", err)
@@ -240,9 +250,23 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latest
 			if err != nil {
 				return false, fmt.Errorf("pseudo version: %w", err)
 			}
-			ver = pv
+			versions[mod] = "v" + strings.TrimPrefix(pv, "v")
+			continue
 		}
-		versions[mod] = ver
+
+		var latest string
+		var skipped []string
+		if resolvableFn != nil {
+			latest, skipped = resolvableFn(mod, major)
+		} else {
+			latest = latestFn(mod, major)
+		}
+		for _, line := range skipped {
+			cmd.Println(line)
+		}
+		if latest != "" {
+			versions[mod] = latest
+		}
 	}
 	if len(versions) == 0 {
 		return false, nil
@@ -267,16 +291,17 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latest
 	}
 
 	reModule := regexp.MustCompile(fmt.Sprintf(`^github\.com/gofiber/%s/([a-zA-Z0-9_]+)(?:/v\d+)?$`, regexp.QuoteMeta(repo)))
-	changedMod, err := updateGoModRequirements(cwd, func(path string) (string, string, bool) {
+	changedMod, err := updateGoModRequirements(cwd, func(path string) (requirementTarget, bool) {
 		m := reModule.FindStringSubmatch(path)
 		if m == nil {
-			return "", "", false
+			return requirementTarget{}, false
 		}
 		ver, ok := versions[m[1]]
 		if !ok {
-			return "", "", false
+			return requirementTarget{}, false
 		}
-		return fmt.Sprintf("github.com/gofiber/%s/%s%s", repo, m[1], majorPath(majorFromVersion(ver))), ver, true
+		newPath := fmt.Sprintf("github.com/gofiber/%s/%s%s", repo, m[1], majorPath(majorFromVersion(ver)))
+		return requirementTarget{path: newPath, version: ver, explicit: hash != ""}, true
 	})
 	if err != nil {
 		return false, err
@@ -289,20 +314,27 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latest
 }
 
 func refreshStorage(cmd *cobra.Command, cwd, hash string) (bool, error) {
-	return refreshThirdParty(cmd, cwd, hash, "storage", "storage", latestStorageVersionFn)
+	return refreshThirdParty(cmd, cwd, hash, "storage", "storage", latestStorageVersionFn, resolvableStorageVersionFn)
 }
 
 func refreshTemplates(cmd *cobra.Command, cwd, hash string) (bool, error) {
-	return refreshThirdParty(cmd, cwd, hash, "template", "template", func(module, major string) (string, []string) {
-		return latestTemplateVersionFn(module, major), nil
-	})
+	return refreshThirdParty(cmd, cwd, hash, "template", "template", latestTemplateVersionFn, nil)
+}
+
+// requirementTarget is the module and the release that a requirement moves to. An explicit
+// release, which the user chose, goes in even when the project requires a newer one.
+type requirementTarget struct {
+	path     string
+	version  string
+	explicit bool
 }
 
 // updateGoModRequirements rewrites the requirements of the go.mod of cwd that target maps to a
 // module and a release. Only the require directives change: a line of a replace or an exclude
 // block reads the same, which is why the go.mod parser finds them. A requirement of a newer
-// release of the same module stays, and a second requirement of a module goes.
-func updateGoModRequirements(cwd string, target func(path string) (newPath, version string, ok bool)) (bool, error) {
+// release of the same module stays, unless the release is explicit, and a second requirement of
+// a module goes.
+func updateGoModRequirements(cwd string, target func(path string) (requirementTarget, bool)) (bool, error) {
 	modFile := filepath.Join(cwd, "go.mod")
 	b, err := os.ReadFile(modFile) // #nosec G304
 	if os.IsNotExist(err) {
@@ -324,10 +356,11 @@ func updateGoModRequirements(cwd string, target func(path string) (newPath, vers
 	var edits []edit
 	required := map[string]bool{}
 	for _, req := range file.Require {
-		newPath, version, ok := target(req.Mod.Path)
+		t, ok := target(req.Mod.Path)
 		if !ok {
 			continue
 		}
+		newPath, version := t.path, t.version
 		if required[newPath] {
 			start := strings.LastIndexByte(content[:req.Syntax.Start.Byte], '\n') + 1
 			end := len(content)
@@ -338,7 +371,7 @@ func updateGoModRequirements(cwd string, target func(path string) (newPath, vers
 			continue
 		}
 		required[newPath] = true
-		if newPath == req.Mod.Path && semver.Compare(req.Mod.Version, version) >= 0 {
+		if newPath == req.Mod.Path && (req.Mod.Version == version || !t.explicit && semver.Compare(req.Mod.Version, version) > 0) {
 			continue
 		}
 		verb := ""
