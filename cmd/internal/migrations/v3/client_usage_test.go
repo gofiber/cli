@@ -336,8 +336,9 @@ func search() []error {
 	a.SetHeader("Authorization", "Basic am9objpkb2U=")
 	a.SetReferer("https://example.com")
 	a.Client().SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS13})
-	a.Client().Debug()
 	_, _, errs := func() (int, []byte, []error) {
+		resp, err := a.Send()
+		raw := &fasthttp.Response{}
 `)
 }
 
@@ -571,14 +572,40 @@ func stream(url string) []error {
 	_, _, errs := a.Bytes()
 	return errs
 }
+
+func streamChain(url string) []error {
+	_, _, errs := fiber.Post(url).BodyStream(strings.NewReader("streamed"), 8).Bytes()
+	return errs
+}
+
+func stdout(url string) []error {
+	_, _, errs := fiber.Get(url).Debug().Bytes()
+	return errs
+}
 `)
 
 	var buf bytes.Buffer
 	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, `	// TODO: v3 writes the debug output of the client to its logger, not to os.Stdout: give it one with SetLogger
-	a.Client().Debug()
+	assert.Contains(t, content, `	a := client.New().R().SetMethod("GET").SetURL(url)
+	_, _, errs := func() (int, []byte, []error) {
+		resp, err := a.Send()
+		raw := &fasthttp.Response{}
+		if resp != nil {
+			raw = resp.RawResponse
+		}
+		fmt.Fprintf(os.Stdout, "Connected to %s(%s)\r\n\r\n", a.RawRequest.URI().Host(), raw.RemoteAddr())
+		_, _ = a.RawRequest.WriteTo(os.Stdout)
+		_, _ = raw.WriteTo(os.Stdout)
+		if err != nil {
+			return 0, nil, []error{err}
+		}
+`)
+	assert.Contains(t, content, `	_, _, errs := func() (int, []byte, []error) {
+		req := client.New().R().SetMethod("GET").SetURL(url)
+		resp, err := req.Send()
+		raw := &fasthttp.Response{}
 `)
 	assert.Contains(t, content, `	a.Client().AddFinalRequestHook(func(_ *client.Client, r *client.Request) error {
 		r.RawRequest.UseHostHeader = true
@@ -586,19 +613,31 @@ func stream(url string) []error {
 		return nil
 	})
 `)
-	assert.Contains(t, content, `	// TODO: v3 has no RetryIf: the client retries as its RetryConfig says (SetRetryConfig); the condition of v2 is kept here
-	_ = func(req *fasthttp.Request) bool { return true }
+	assert.Contains(t, content, `	a.Client().AddFinalRequestHook(func(retryIf fasthttp.RetryIfFunc) client.RequestHook {
+		return func(c *client.Client, _ *client.Request) error {
+			c.FasthttpClient().RetryIfErr = func(req *fasthttp.Request, _ int, _ error) (bool, bool) {
+				return false, retryIf(req)
+			}
+			return nil
+		}
+	}(func(req *fasthttp.Request) bool { return true }))
 `)
 	assert.NotContains(t, content, "Dest(")
 	assert.NotContains(t, content, "SetResponse(")
 	assert.Contains(t, content, ".RawResponse.CopyTo(resp)\n")
 	assert.Contains(t, content, `	a.SetHeader("Content-Type", "text/plain")
-	// TODO: v3 sends no stream: the body is read into memory before the request is sent
+	a.RawRequest.SetBodyStream(strings.NewReader("streamed"), -1)
 	_, _, errs := func() (int, []byte, []error) {
+		resp, err := a.Send()
 `)
-	assert.Contains(t, content, ":= io.ReadAll(strings.NewReader(\"streamed\"))\n")
-	assert.Contains(t, content, ".SetRawBody(")
-	assert.NotContains(t, content, "TODO: migrate")
+	assert.Contains(t, content, `		req := client.New().R().SetMethod("POST").SetURL(url).SetHeader("Content-Type", "application/octet-stream")
+		req.RawRequest.SetBodyStream(strings.NewReader("streamed"), 8)
+		resp, err := req.Send()
+`)
+	assert.NotContains(t, content, "io.ReadAll")
+	assert.NotContains(t, content, "SetRawBody")
+	assert.NotContains(t, content, "Debug(")
+	assert.NotContains(t, content, "TODO")
 	assert.NotContains(t, content, "fiber.")
 
 	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
@@ -898,9 +937,7 @@ func changed(u string, p *payload) []error {
 }
 `,
 		"stream": `func stream(u string, b []byte) *fiber.Agent {
-	a := fiber.Post(u)
-	a.ContentType("text/plain")
-	a.BodyStream(bytes.NewReader(b), len(b))
+	a := fiber.Post(u).ContentType("text/plain").BodyStream(bytes.NewReader(b), len(b))
 	return a
 }
 `,
@@ -969,10 +1006,44 @@ func send(a *fiber.Agent, args *fasthttp.Args) []error {
 	for name := range cases {
 		content := readFile(t, filepath.Join(dir, name, "main.go"))
 		assert.Contains(t, content, note+"\ta := fiber.", name)
-		for _, s := range []string{"client.", "SetRawBody", "AddFiles", "CopyTo", "io.ReadAll", "SetHeader("} {
+		for _, s := range []string{"client.", "SetRawBody", "AddFiles", "CopyTo", "SetBodyStream", "SetHeader("} {
 			assert.NotContains(t, content, s, name)
 		}
 	}
+}
+
+// A stream that a statement gives the agent goes to the raw request there, as v2 gave it the
+// request: an agent handed on takes it too.
+func Test_MigrateClientUsage_StreamOfAgentHandedOn(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"bytes"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func stream(u string, b []byte) *fiber.Agent {
+	a := fiber.Post(u)
+	a.ContentType("text/plain")
+	a.BodyStream(bytes.NewReader(b), len(b))
+	return a
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	assert.Contains(t, readFile(t, file), `func stream(u string, b []byte) *client.Request {
+	a := client.New().R().SetMethod("POST").SetURL(u)
+	a.SetHeader("Content-Type", "text/plain")
+	a.RawRequest.SetBodyStream(bytes.NewReader(b), len(b))
+	return a
+}
+`)
 }
 
 // The types of the file follow agents that holders the migration follows hand over: a variable

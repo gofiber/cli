@@ -60,7 +60,7 @@ func migrateProxyTLSConfigContent(content string) string {
 		}
 
 		if fasthttp == "" {
-			fasthttp = "fasthttp"
+			fasthttp = pkgFasthttp
 			needsImport = true
 		}
 		src.replace(call, proxy+".WithClient(&"+fasthttp+".Client{TLSConfig: "+src.text(call.Args[0])+"})")

@@ -19,7 +19,7 @@ import (
 // names what it was given.
 type deferredOpt struct {
 	stmt  ast.Node // the statement of the option
-	value ast.Expr // what the option was given
+	value ast.Expr // what the option was given, if anything
 	sent  bool
 }
 
@@ -39,6 +39,9 @@ func (m *clientMigration) sentWith(d *deferredOpt, res ast.Node) bool {
 	i, j := slices.Index(list, opt), slices.Index(list, send)
 	if i < 0 || j <= i {
 		return false
+	}
+	if d.value == nil {
+		return true
 	}
 	names := m.namesOf(d.value)
 	for _, s := range list[i+1 : j] {

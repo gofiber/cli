@@ -26,12 +26,6 @@ const (
 	noBodyNote = "// TODO: v3 sends no Content-Type with a request that has no body; v2 sent application/octet-stream"
 	// queryNote is put above a query string moved to v3 that v3 may send otherwise.
 	queryNote = "// TODO: v3 encodes the query again, a space as +; v2 sent the query string as it was given"
-	// debugNote is put above the debug output of v2 to the writer %s.
-	debugNote = "// TODO: v3 writes the debug output of the client to its logger, not to %s: give it one with SetLogger"
-	// retryNote is put above the condition of RetryIf of v2, which v3 has no counterpart of.
-	retryNote = "// TODO: v3 has no RetryIf: the client retries as its RetryConfig says (SetRetryConfig); the condition of v2 is kept here"
-	// streamNote is put above a request whose body v2 streamed.
-	streamNote = "// TODO: v3 sends no stream: the body is read into memory before the request is sent"
 	// unsentNote is put in place of a file %s of v2 that v2 did not send.
 	unsentNote = "// TODO: v2 sent no file of %s without a MultipartForm after it, and neither does this request: add it with AddFiles if it should go"
 	// fieldsNote is put above fields of a multipart form of v2 with no file.
@@ -154,6 +148,7 @@ type clientMigration struct {
 	client    string // the name the client package gets in the file
 	// the imports that new code needs
 	needClient, needBase64, needTLS, needStrings, needJSON, needIO, needBytes bool
+	needFmt, needOS, needFasthttp                                             bool
 }
 
 // migrateClientContent migrates the client code of content, whose names another file may use as
@@ -295,6 +290,15 @@ func migrateClientContent(content string, elsewhere func(string) bool) (string, 
 	}
 	if m.needBytes && src.importName(regexp.MustCompile(`^bytes$`)) == "" {
 		out = addImport(out, "bytes")
+	}
+	if m.needFmt && src.importName(regexp.MustCompile(`^fmt$`)) == "" {
+		out = addImport(out, "fmt")
+	}
+	if m.needOS && src.importName(osPath) == "" {
+		out = addImport(out, "os")
+	}
+	if m.needFasthttp && src.importName(fasthttpPath) == "" {
+		out = addImport(out, "github.com/valyala/fasthttp")
 	}
 	return noteClientLeftovers(out)
 }
@@ -513,6 +517,9 @@ func (m *clientMigration) commitTx(tx *agentTx) {
 	m.needStrings = m.needStrings || tx.strs
 	m.needJSON = m.needJSON || tx.needJSON
 	m.needIO = m.needIO || tx.needIO
+	m.needFmt = m.needFmt || tx.needFmt
+	m.needOS = m.needOS || tx.needOS
+	m.needFasthttp = m.needFasthttp || tx.needFasthttp
 	m.needClient = true
 	for _, obj := range tx.fileVars {
 		m.formFiles[obj].used = true
@@ -537,6 +544,28 @@ func (m *clientMigration) jsonName() string {
 	}
 	return pkgJSON
 }
+
+// fasthttpName returns the name the file gives fasthttp, or fasthttp, the name of the import the
+// migration adds.
+func (m *clientMigration) fasthttpName() string {
+	if name := m.src.importName(fasthttpPath); name != "" {
+		return name
+	}
+	return pkgFasthttp
+}
+
+// osName returns the name the file gives os, or os, the name of the import the migration adds.
+func (m *clientMigration) osName() string {
+	if name := m.src.importName(osPath); name != "" {
+		return name
+	}
+	return "os"
+}
+
+var osPath = regexp.MustCompile(`^os$`)
+
+// pkgFasthttp is the name of fasthttp.
+const pkgFasthttp = "fasthttp"
 
 // identNamesOf returns the words of text that may be identifiers.
 func identNamesOf(text string) map[string]bool {
@@ -596,7 +625,7 @@ func (m *clientMigration) formFileVars() map[any]*formFile {
 				case slices.Contains(p.Args, ast.Expr(u)):
 					// an argument of FileData, which the agent migrates, or of nothing it knows
 					sel, isSel := p.Fun.(*ast.SelectorExpr)
-					ok = isSel && sel.Sel.Name == "FileData"
+					ok = isSel && sel.Sel.Name == optFileData
 				default:
 					ok = false
 				}
@@ -828,7 +857,9 @@ type agentTx struct {
 	rawJSON, marshal string
 	jsonEncoder      string // the JSONEncoder of v2 given so far
 	response         string // the Response of v2 that the response is copied to
-	stream           string // the reader of the body that v2 streamed
+	stream           string // the reader of the body that v2 streamed, in a chain, and streamSize its size
+	streamSize       string
+	debug            string // the writer that v2 wrote the request and the response to, once sent
 	keep             string // the statement that takes the place of an option that goes
 	av               agentVar
 
@@ -847,6 +878,9 @@ type agentTx struct {
 	// jsonRaw is set when a JSON body goes as a raw body
 	jsonRaw          bool
 	needJSON, needIO bool
+	// streamed is set when the body is a stream given to the raw request
+	streamed                      bool
+	needFmt, needOS, needFasthttp bool
 	// escaped is set when the agent is handed on: returned, given to a function or a field
 	escaped bool
 	// partial is set for an agent handed from holder to holder: what it is given here is not all
@@ -1104,7 +1138,10 @@ func (tx *agentTx) statement(base string, elems []chainElem, top ast.Expr, paren
 		return false
 	}
 	tx.cur = stmt
-	if len(elems) == 1 && elems[0].name == "MultipartForm" && len(elems[0].call.Args) == 1 {
+	if len(elems) == 1 && elems[0].name == optBodyStream && len(elems[0].call.Args) == 2 && elems[0].call.Ellipsis == token.NoPos {
+		return tx.bodyStream(base, elems[0].call.Args, top)
+	}
+	if len(elems) == 1 && elems[0].name == optMultipartForm && len(elems[0].call.Args) == 1 {
 		if id, isIdent := elems[0].call.Args[0].(*ast.Ident); !isIdent || id.Name != identNil {
 			return tx.multipartFields(base, elems[0].call.Args[0], top)
 		}
@@ -1129,11 +1166,30 @@ func (tx *agentTx) statement(base string, elems []chainElem, top ast.Expr, paren
 	return true
 }
 
+// bodyStream migrates BodyStream(r, size) of v2 in a statement of its own: the raw request of v3
+// takes the stream, which v3 sends as v2 did. v2 sent a Content-Type of its own with a body that
+// set none.
+func (tx *agentTx) bodyStream(base string, args []ast.Expr, top ast.Expr) bool {
+	if tx.sawBody || tx.streamed || tx.octetStreamElsewhere() {
+		return false
+	}
+	tx.sawRawBody, tx.sawBody, tx.streamed = true, true, true
+	text := fmt.Sprintf("%s.RawRequest.SetBodyStream(%s, %s)", base, tx.m.src.text(args[0]), tx.m.src.text(args[1]))
+	if tx.octetStream {
+		text += "\n" + tx.m.src.lineIndent(top) + base + `.SetHeader("Content-Type", "application/octet-stream")`
+	}
+	tx.replace(top, text)
+	return true
+}
+
 // multipartFields migrates MultipartForm(args) of v2, which wrote the fields of args and the
 // files given before it in a multipart form: the request adds the fields to its form, which v3
 // sends as a multipart form with the files. Without a file, v3 sends them as a form of its own.
 func (tx *agentTx) multipartFields(base string, args, top ast.Expr) bool {
 	tx.sawMultipart = true
+	if tx.streamed {
+		return false
+	}
 	if !tx.probing && tx.multipartDone {
 		return false
 	}
@@ -1264,9 +1320,6 @@ func (tx *agentTx) result(base string, elems []chainElem, top ast.Expr) bool {
 		}
 		d.sent = true
 	}
-	if tx.stream != "" {
-		tx.note(streamNote)
-	}
 	text, ok := tx.m.sendFunc(req, last, top, tx.extras())
 	if !ok {
 		return false
@@ -1279,15 +1332,20 @@ func (tx *agentTx) result(base string, elems []chainElem, top ast.Expr) bool {
 // sendExtras is what the function that sends a request does besides: a body it makes first,
 // from a JSON value or a stream of v2, and a response of v2 it copies the response to.
 type sendExtras struct {
-	json, marshal string
-	stream        string
-	response      string
+	json, marshal      string
+	stream, streamSize string
+	response           string
+	debug              string // the writer of the debug output of v2
+	fasthttp           string // the name of fasthttp in the file
 }
 
 // extras returns what the function that sends the request of the agent does besides, and notes
 // the imports it needs.
 func (tx *agentTx) extras() sendExtras {
-	x := sendExtras{json: tx.rawJSON, stream: tx.stream, response: tx.response}
+	x := sendExtras{
+		json: tx.rawJSON, stream: tx.stream, streamSize: tx.streamSize, response: tx.response, debug: tx.debug,
+		fasthttp: tx.m.fasthttpName(),
+	}
 	if x.json != "" {
 		x.marshal = tx.marshal
 		if x.marshal == "" {
@@ -1295,8 +1353,8 @@ func (tx *agentTx) extras() sendExtras {
 			tx.needJSON = true
 		}
 	}
-	if x.stream != "" {
-		tx.needIO = true
+	if x.debug != "" {
+		tx.needFmt, tx.needFasthttp = true, true
 	}
 	return x
 }
@@ -1305,36 +1363,61 @@ func (tx *agentTx) extras() sendExtras {
 // what the result call of v2 did.
 func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr, x sendExtras) (string, bool) {
 	taken := identNames(top)
-	for _, text := range []string{x.json, x.marshal, x.stream, x.response} {
+	for _, text := range []string{x.json, x.marshal, x.stream, x.streamSize, x.response, x.debug} {
 		for name := range identNamesOf(text) {
 			taken[name] = true
 		}
 	}
 	// the body made first goes in a variable that the response body does not take
 	reqBody := ""
-	if x.json != "" || x.stream != "" {
+	if x.json != "" {
 		reqBody = freshName("body", taken)
 	}
+	// the request goes in a variable when the function names it more than once
+	reqVar := req
+	if (x.stream != "" || x.debug != "") && !reIdent.MatchString(req) {
+		reqVar = freshName("req", taken)
+	}
 	resp, errName := freshName("resp", taken), freshName("err", taken)
+	raw := ""
+	if x.debug != "" {
+		raw = freshName("raw", taken)
+	}
 	indent := m.src.lineIndent(top)
 	var b strings.Builder
 	line := func(depth int, format string, args ...any) {
 		fmt.Fprintf(&b, "%s%s%s\n", indent, strings.Repeat("\t", depth), fmt.Sprintf(format, args...))
 	}
 	// before goes first in the function, and after once the response is there
+	send := reqVar
 	before := func(zero string) {
+		if reqVar != req {
+			line(1, "%s := %s", reqVar, req)
+		}
 		switch {
 		case x.json != "":
 			line(1, "%s, %s := %s(%s)", reqBody, errName, x.marshal, x.json)
+			line(1, "if %s != nil {", errName)
+			line(2, "return 0, %s, []error{%s}", zero, errName)
+			line(1, "}")
+			send = reqVar + ".SetRawBody(" + reqBody + ")"
 		case x.stream != "":
-			line(1, "%s, %s := io.ReadAll(%s)", reqBody, errName, x.stream)
-		default:
+			line(1, "%s.RawRequest.SetBodyStream(%s, %s)", reqVar, x.stream, x.streamSize)
+		}
+	}
+	// sent writes what v2 wrote to the writer of its debug output once the request was sent, a
+	// response with nothing in it when there was none
+	sent := func() {
+		if x.debug == "" {
 			return
 		}
-		line(1, "if %s != nil {", errName)
-		line(2, "return 0, %s, []error{%s}", zero, errName)
+		line(1, "%s := &%s.Response{}", raw, x.fasthttp)
+		line(1, "if %s != nil {", resp)
+		line(2, "%s = %s.RawResponse", raw, resp)
 		line(1, "}")
-		req += ".SetRawBody(" + reqBody + ")"
+		line(1, "fmt.Fprintf(%s, \"Connected to %%s(%%s)\\r\\n\\r\\n\", %s.RawRequest.URI().Host(), %s.RemoteAddr())", x.debug, reqVar, raw)
+		line(1, "_, _ = %s.RawRequest.WriteTo(%s)", reqVar, x.debug)
+		line(1, "_, _ = %s.WriteTo(%s)", raw, x.debug)
 	}
 	after := func() {
 		if x.response != "" {
@@ -1352,7 +1435,8 @@ func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr, x s
 		}
 		fmt.Fprintf(&b, "func() (int, %s, []error) {\n", typ)
 		before(zero)
-		line(1, "%s, %s := %s.Send()", resp, errName, req)
+		line(1, "%s, %s := %s.Send()", resp, errName, send)
+		sent()
 		line(1, "if %s != nil {", errName)
 		line(2, "return 0, %s, []error{%s}", zero, errName)
 		line(1, "}")
@@ -1366,7 +1450,8 @@ func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr, x s
 		body := freshName("body", taken)
 		b.WriteString("func() (int, []byte, []error) {\n") //nolint:errcheck // strings.Builder.WriteString never fails
 		before("nil")
-		line(1, "%s, %s := %s.Send()", resp, errName, req)
+		line(1, "%s, %s := %s.Send()", resp, errName, send)
+		sent()
 		line(1, "if %s != nil {", errName)
 		line(2, "return 0, nil, []error{%s}", errName)
 		line(1, "}")
@@ -1384,11 +1469,28 @@ func (m *clientMigration) sendFunc(req string, last chainElem, top ast.Expr, x s
 	return b.String(), true
 }
 
+// The options of an agent of v2 that the migration names in more than one place.
+const (
+	optBodyStream    = "BodyStream"
+	optFileData      = "FileData"
+	optMultipartForm = "MultipartForm"
+)
+
+// bodyOptions are the options of an agent of v2 that give its request a body.
+var bodyOptions = map[string]bool{
+	"Body": true, "SetBody": true, "BodyString": true, "SetBodyString": true, optBodyStream: true, "JSON": true,
+	"XML": true, "Form": true, methodSendFile: true, "SendFiles": true, optFileData: true, optMultipartForm: true,
+}
+
+// reIdent matches an identifier.
+var reIdent = regexp.MustCompile(`^[A-Za-z_]\w*$`)
+
 // option returns the setter of v3 that does what an option of v2 did: the level it is
 // called on, and its text, "" for an option that has nothing left to do.
 func (tx *agentTx) option(e chainElem) (int, string, bool) {
 	args := e.call.Args
-	if e.call.Ellipsis != token.NoPos {
+	// a body given with a stream of the raw request: the migration keeps one or the other
+	if e.call.Ellipsis != token.NoPos || (tx.streamed && bodyOptions[e.name]) {
 		return 0, "", false
 	}
 	text := func(i int) string { return tx.m.src.text(args[i]) }
@@ -1480,7 +1582,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		}
 		tx.sawBody = true
 		return levelRequest, form + ".SetRawBody(append([]byte(nil), " + tx.operand(args[0]) + ".QueryString()...))", true
-	case (e.name == "SendFile" && (n == 1 || n == 2)) || (e.name == "SendFiles" && n > 0):
+	case (e.name == methodSendFile && (n == 1 || n == 2)) || (e.name == "SendFiles" && n > 0):
 		// v2 sends a file in the multipart form that MultipartForm writes after it, and no
 		// other: v3 sends every file. Of an agent handed on, that form may be written elsewhere.
 		if !tx.probing && (!tx.multipart || tx.multipartDone) {
@@ -1495,7 +1597,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 			return levelRequest, "", true
 		}
 		files := make([]string, 0, (n+1)/2)
-		if e.name == "SendFile" {
+		if e.name == methodSendFile {
 			files = append(files, tx.file(args...))
 		} else {
 			for i := 0; i < n; i += 2 {
@@ -1505,7 +1607,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		tx.files += len(files)
 		tx.sawBody = true
 		return levelRequest, ".AddFiles(" + strings.Join(files, ", ") + ")", true
-	case e.name == "MultipartForm" && n == 1:
+	case e.name == optMultipartForm && n == 1:
 		// a multipart form of the files given before it, with no fields, is the body v3 sends
 		// for files
 		if id, ok := args[0].(*ast.Ident); !ok || id.Name != identNil {
@@ -1561,10 +1663,19 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		tx.reuse = true
 		return levelRequest, "", true
 	case e.name == "Debug" && n <= 1:
-		if n == 1 {
-			tx.note(fmt.Sprintf(debugNote, text(0)))
+		// v2 wrote the request and the response to the writer, os.Stdout by default, once the
+		// request was sent: so does the function that sends it
+		if tx.debug != "" {
+			return 0, "", false
 		}
-		return levelClient, ".Debug()", true
+		tx.debug = tx.m.osName() + ".Stdout"
+		tx.needOS = tx.m.src.importName(osPath) == ""
+		var w ast.Expr
+		if n == 1 {
+			tx.debug, tx.needOS, w = text(0), false, args[0]
+		}
+		tx.atTheSend(w)
+		return levelRequest, "", true
 	case (e.name == "Host" || e.name == "HostBytes") && n == 1:
 		// v3 sends the host of the URL, unless the raw request takes the one of its header
 		host := text(0)
@@ -1575,9 +1686,13 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		return levelClient, fmt.Sprintf(".AddFinalRequestHook(func(_ *%[1]s.Client, %[2]s *%[1]s.Request) error {\n%[2]s.RawRequest.UseHostHeader = true\n%[2]s.RawRequest.Header.SetHost(%[3]s)\nreturn nil\n})",
 			tx.m.client, r, host), true
 	case e.name == "RetryIf" && n == 1:
-		tx.note(retryNote)
-		tx.keep = "_ = " + text(0)
-		return levelRequest, "", true
+		// v2 gave the condition to the fasthttp client of the agent, which v3 has too: the
+		// condition is taken where it is given, as v2 took it
+		tx.needFasthttp = true
+		return levelClient, fmt.Sprintf(".AddFinalRequestHook(func(retryIf %[2]s.RetryIfFunc) %[1]s.RequestHook {\n"+
+			"return func(c *%[1]s.Client, _ *%[1]s.Request) error {\n"+
+			"c.FasthttpClient().RetryIfErr = func(req *%[2]s.Request, _ int, _ error) (bool, bool) {\n"+
+			"return false, retryIf(req)\n}\nreturn nil\n}\n}(%[3]s))", tx.m.client, tx.m.fasthttpName(), text(0)), true
 	case e.name == "Dest" && n == 1:
 		// the body of v3 is a slice of its own; the buffer stays in use
 		tx.keep = "_ = " + text(0)
@@ -1589,18 +1704,19 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		tx.response = text(0)
 		tx.atTheSend(args[0])
 		return levelRequest, "", true
-	case e.name == "BodyStream" && n == 2:
-		if tx.stream != "" || tx.rawJSON != "" {
+	case e.name == optBodyStream && n == 2:
+		// in a chain, the function that sends the request gives it the stream, as v2 sent it
+		if tx.sawBody || tx.streamed {
 			return 0, "", false
 		}
-		tx.stream = text(0)
+		tx.stream, tx.streamSize = text(0), text(1)
 		tx.atTheSend(args[0])
 		tx.sawRawBody, tx.sawBody = true, true
 		if tx.octetStreamElsewhere() {
 			return 0, "", false
 		}
 		return levelRequest, tx.octetStreamHeader(), true
-	case e.name == "FileData" && n > 0:
+	case e.name == optFileData && n > 0:
 		files := make([]string, 0, n)
 		// as SendFile: v2 sends a FormFile in the multipart form written after it, and no other
 		for _, arg := range args {
@@ -1854,9 +1970,6 @@ func (m *clientMigration) anonymousChains(handled map[*ast.CallExpr]bool) {
 		if !ok {
 			return true
 		}
-		if tx.stream != "" {
-			tx.note(streamNote)
-		}
 		text, ok := m.sendFunc(req, elems[len(elems)-1], call, tx.extras())
 		if !ok {
 			return true
@@ -1889,7 +2002,7 @@ func noteClientLeftovers(content string) (string, bool) {
 	}
 	fasthttp, needFasthttp := src.importName(fasthttpPath), false
 	if fasthttp == "" {
-		fasthttp = "fasthttp"
+		fasthttp = pkgFasthttp
 	}
 	parents := src.parents()
 	noted := map[ast.Node]bool{}
