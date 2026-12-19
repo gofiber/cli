@@ -198,3 +198,49 @@ func run(srv *Server, s *service) {
 	assert.Contains(t, content, `_ = app.Listen(":443", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem"})`)
 	assert.Contains(t, content, `_ = s.App.Listen(":444", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem"})`)
 }
+
+// v2 refused to listen without a certificate and a key, and ListenMutualTLS without the file of
+// its client CAs, where a ListenConfig of v3 without them listens in plain text, or without
+// asking for client certificates. Paths that may be empty keep that check; literal ones need
+// none.
+func Test_MigrateListenMethods_EmptyPaths(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func run(cert, key, ca string) {
+	app := fiber.New()
+	_ = app.ListenTLS(":443", cert, key)
+	_ = app.ListenMutualTLS(":444", "cert.pem", "key.pem", ca)
+	_ = app.ListenTLS(":445", "cert.pem", "key.pem")
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateListenMethods(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `	_ = func(addr, certFile, keyFile string) error {
+		if certFile == "" || keyFile == "" {
+			return errors.New("tls: provide a valid cert or key path")
+		}
+		return app.Listen(addr, fiber.ListenConfig{CertFile: certFile, CertKeyFile: keyFile})
+	}(":443", cert, key)
+`)
+	assert.Contains(t, content, `	_ = func(addr, certFile, keyFile, clientCertFile string) error {
+		if certFile == "" || keyFile == "" {
+			return errors.New("tls: provide a valid cert or key path")
+		}
+		if clientCertFile == "" {
+			return errors.New("tls: provide a valid client certificate path")
+		}
+		return app.Listen(addr, fiber.ListenConfig{CertFile: certFile, CertKeyFile: keyFile, CertClientFile: clientCertFile})
+	}(":444", "cert.pem", "key.pem", ca)
+`)
+	assert.Contains(t, content, `	_ = app.Listen(":445", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem"})
+`)
+	assert.Contains(t, content, "\t\"errors\"\n")
+}

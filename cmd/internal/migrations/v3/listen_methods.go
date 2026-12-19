@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -115,7 +116,13 @@ func migrateListenMethodsContent(content string, projectDeclared map[string]bool
 		tls = pkgTLS
 	}
 
-	usedFiber, usedTLS := false, false
+	errorsName := src.importName(errorsPath)
+	needErrors := errorsName == ""
+	if needErrors {
+		errorsName = "errors"
+	}
+
+	usedFiber, usedTLS, usedErrors := false, false, false
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -131,10 +138,18 @@ func migrateListenMethodsContent(content string, projectDeclared map[string]bool
 		}
 		var cfg string
 		switch {
-		case sel.Sel.Name == "ListenTLS" && len(args) == 3:
-			cfg = fmt.Sprintf("CertFile: %s, CertKeyFile: %s", args[1], args[2])
-		case sel.Sel.Name == "ListenMutualTLS" && len(args) == 4:
-			cfg = fmt.Sprintf("CertFile: %s, CertKeyFile: %s, CertClientFile: %s", args[1], args[2], args[3])
+		case (sel.Sel.Name == "ListenTLS" && len(args) == 3) || (sel.Sel.Name == "ListenMutualTLS" && len(args) == 4):
+			// v2 refused paths that are empty, where a ListenConfig of v3 listens without them
+			if !slices.ContainsFunc(call.Args[1:], func(a ast.Expr) bool { v, ok := stringValue(a); return !ok || v == "" }) {
+				cfg = fmt.Sprintf("CertFile: %s, CertKeyFile: %s", args[1], args[2])
+				if len(args) == 4 {
+					cfg += ", CertClientFile: " + args[3]
+				}
+				break
+			}
+			usedFiber, usedErrors = true, true
+			src.replace(call, checkedTLSListen(src.text(call), src.text(sel.X), fiber, errorsName, args))
+			return false
 		case sel.Sel.Name == "ListenTLSWithCertificate" && len(args) == 2:
 			cfg = fmt.Sprintf("TLSConfig: &%[1]s.Config{MinVersion: %[1]s.VersionTLS12, Certificates: []%[1]s.Certificate{%[2]s}}", tls, args[1])
 			usedTLS = true
@@ -160,5 +175,29 @@ func migrateListenMethodsContent(content string, projectDeclared map[string]bool
 	if usedTLS && needTLS {
 		out = addImport(out, "crypto/tls")
 	}
+	if usedErrors && needErrors {
+		out = addImport(out, "errors")
+	}
 	return out
+}
+
+var errorsPath = regexp.MustCompile(`^errors$`)
+
+// checkedTLSListen returns a function, called in place, that checks the paths of ListenTLS or
+// ListenMutualTLS, whose arguments args are, as v2 did, before it listens on app with them.
+func checkedTLSListen(text, app, fiber, errorsName string, args []string) string {
+	addr := unusedName(text, "addr", "address", "listenAddr")
+	cert := unusedName(text, "certFile", "certPath", "tlsCertFile")
+	key := unusedName(text, "keyFile", "keyPath", "tlsKeyFile")
+	params := addr + ", " + cert + ", " + key
+	check := fmt.Sprintf("if %s == \"\" || %s == \"\" {\nreturn %s.New(\"tls: provide a valid cert or key path\")\n}\n", cert, key, errorsName)
+	cfg := fmt.Sprintf("CertFile: %s, CertKeyFile: %s", cert, key)
+	if len(args) == 4 {
+		ca := unusedName(text, "clientCertFile", "clientCAFile", "caFile")
+		params += ", " + ca
+		check += fmt.Sprintf("if %s == \"\" {\nreturn %s.New(\"tls: provide a valid client certificate path\")\n}\n", ca, errorsName)
+		cfg += ", CertClientFile: " + ca
+	}
+	return fmt.Sprintf("func(%s string) error {\n%sreturn %s.Listen(%s, %s.ListenConfig{%s})\n}(%s)",
+		params, check, app, addr, fiber, cfg, strings.Join(args, ", "))
 }
