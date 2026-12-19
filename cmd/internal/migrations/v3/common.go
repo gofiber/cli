@@ -3,6 +3,8 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"go/scanner"
+	"go/token"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,6 +18,26 @@ var (
 	hexRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	b64Re = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=?$`)
 )
+
+// commentRanges returns the offsets of the comments of src, a piece of Go code, from the start
+// of each comment to its end.
+func commentRanges(src string) [][2]int {
+	fset := token.NewFileSet()
+	file := fset.AddFile("", fset.Base(), len(src))
+	var s scanner.Scanner
+	s.Init(file, []byte(src), nil, scanner.ScanComments)
+	var ranges [][2]int
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			return ranges
+		}
+		if tok == token.COMMENT {
+			start := file.Offset(pos)
+			ranges = append(ranges, [2]int{start, start + len(lit)})
+		}
+	}
+}
 
 func isIdentifierChar(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
@@ -176,6 +198,7 @@ func replaceField(src, field string, fn func(indent, val, comma, comment, newlin
 
 func replaceFieldImpl(src, field string, unquote bool, fn func(indent, val, comma, comment, newline string) string) string {
 	re := regexp.MustCompile(regexp.QuoteMeta(field) + `:\s*`)
+	comments := commentRanges(src)
 	var b strings.Builder
 	pos := 0
 
@@ -186,6 +209,15 @@ func replaceFieldImpl(src, field string, unquote bool, fn func(indent, val, comm
 		}
 		loc[0] += pos
 		loc[1] += pos
+		// the name in a comment, such as the note of an earlier run, or the end of a longer
+		// name is no field
+		if (loc[0] > 0 && isIdentifierChar(src[loc[0]-1])) || slices.ContainsFunc(comments, func(r [2]int) bool {
+			return loc[0] >= r[0] && loc[0] < r[1]
+		}) {
+			b.WriteString(src[pos:loc[1]]) //nolint:errcheck // WriteString never returns an error
+			pos = loc[1]
+			continue
+		}
 
 		start := loc[0]
 		valStart := loc[1]

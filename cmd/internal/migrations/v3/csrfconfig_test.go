@@ -140,6 +140,10 @@ var _ = csrf.New(csrf.Config{
 	assert.Contains(t, content, "// TODO: migrate KeyLookup: strings.Join([]string{\"header\", \"X-CSRF-Token\"}, \":\")")
 	assert.NotContains(t, content, "Extractor")
 	assert.Contains(t, buf.String(), "Migrating CSRF middleware configs")
+
+	// a second run leaves the config to the note
+	require.NoError(t, v3.MigrateCSRFConfig(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 func Test_MigrateCSRFConfig_IgnoresOtherConfigs(t *testing.T) {
