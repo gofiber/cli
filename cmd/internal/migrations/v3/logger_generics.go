@@ -158,7 +158,14 @@ func migrateCustomLoggers(content string, members func(pkg, typ string) typeMemb
 			name := param.Names[0].Name
 			v := unusedName(src.text(fn), "v", "value", "arg")
 			src.replace(param, v+" any")
-			src.insertAt(fn.Body.Lbrace+1, fmt.Sprintf("\n%s\t%s, _ := %s.(%s.Context)", src.lineIndent(fn), name, v, contextName))
+			indent := src.lineIndent(fn)
+			assertion := fmt.Sprintf("\n%s\t%s, _ := %s.(%s.Context)", indent, name, v, contextName)
+			// a body that uses the parameter has a statement: on the line of the brace, it goes
+			// on the next line, after the assertion
+			if src.fset.Position(fn.Body.List[0].Pos()).Line == src.fset.Position(fn.Body.Lbrace).Line {
+				assertion += "\n" + indent + "\t"
+			}
+			src.insertAt(fn.Body.Lbrace+1, assertion)
 		} else {
 			src.replace(param.Type, "any")
 		}

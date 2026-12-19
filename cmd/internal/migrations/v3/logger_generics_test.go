@@ -246,6 +246,48 @@ func (l *valueLogger) Logger() any { return l }
 	assert.Equal(t, content, readFile(t, file))
 }
 
+// A WithContext on one line that uses its context gets the assertion on a line of its own.
+func Test_MigrateLoggerGenerics_CustomLoggerOneLineUsesContext(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"context"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+type T struct {
+	log.CommonLogger
+	ctx context.Context
+}
+
+func (l *T) WithContext(ctx context.Context) log.CommonLogger { return &T{ctx: ctx} }
+
+var _ log.AllLogger = &T{}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `func (l *T) WithContext(v any) log.CommonLogger {
+	ctx, _ := v.(context.Context)
+	return &T{ctx: ctx}
+}
+
+// Logger returns the logger, for the AllLogger of v3.
+func (l *T) Logger() any { return l }
+`)
+	assert.Contains(t, content, "var _ log.AllLogger[any] = &T{}\n")
+
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
+
 // A logger whose type has a field named Logger, as one that embeds the *log.Logger of the
 // standard library, in any file of its package, cannot have the method Logger: its WithContext
 // takes an any, and gets a note.
