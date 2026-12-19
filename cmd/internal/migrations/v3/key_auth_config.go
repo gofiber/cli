@@ -44,11 +44,15 @@ func migrateKeyAuthContent(content string) string {
 		return content
 	}
 
-	needExtractors := false
+	needExtractors, needCmp := false, false
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		lit, ok := n.(*ast.CompositeLit)
-		if ok && isPkgSelector(lit.Type, name, typeConfig) && migrateLookupFields(src, lit, "KeyLookup", "AuthScheme") {
+		if !ok || !isPkgSelector(lit.Type, name, typeConfig) {
+			return true
+		}
+		if wrote, usesCmp := migrateLookupFields(src, lit, "KeyLookup", "AuthScheme"); wrote {
 			needExtractors = true
+			needCmp = needCmp || usesCmp
 		}
 		return true
 	})
@@ -56,6 +60,9 @@ func migrateKeyAuthContent(content string) string {
 	out := src.apply()
 	if needExtractors {
 		out = addImport(out, extractorsPath)
+	}
+	if needCmp {
+		out = addImport(out, "cmp")
 	}
 	return out
 }

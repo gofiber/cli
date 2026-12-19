@@ -145,3 +145,31 @@ var custom = keyauth.New(keyauth.Config{
 	require.NoError(t, v3.MigrateKeyAuthConfig(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
 }
+
+// With the default lookup, v2 took Bearer for a scheme that is empty when the app runs; with
+// a lookup of its own, the scheme stays as it is.
+func Test_MigrateKeyAuthConfig_RuntimeScheme(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"os"
+
+	"github.com/gofiber/fiber/v3/middleware/keyauth"
+)
+
+var fromEnv = keyauth.New(keyauth.Config{AuthScheme: os.Getenv("AUTH_SCHEME")})
+
+var explicit = keyauth.New(keyauth.Config{KeyLookup: "header:Authorization", AuthScheme: os.Getenv("AUTH_SCHEME")})
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateKeyAuthConfig(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `var fromEnv = keyauth.New(keyauth.Config{Extractor: extractors.FromAuthHeader(cmp.Or(os.Getenv("AUTH_SCHEME"), "Bearer"))})`)
+	assert.Contains(t, content, `var explicit = keyauth.New(keyauth.Config{Extractor: extractors.FromAuthHeader(os.Getenv("AUTH_SCHEME"))})`)
+	assert.Contains(t, content, "\t\"cmp\"\n")
+}
