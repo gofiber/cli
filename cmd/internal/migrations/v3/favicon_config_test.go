@@ -50,3 +50,64 @@ func register(app *fiber.App) {
 	require.NoError(t, v3.MigrateFaviconConfig(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
 }
+
+// The File of a favicon config that an http.FileSystem opened is a path of the fs.FS that
+// takes its place: http.FS opened it without its leading slash, and http.Dir as the clean
+// path from its root, where an fs.FS opens neither a path with a leading slash.
+func Test_MigrateFaviconConfig_FilePath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"embed"
+	"net/http"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/favicon"
+)
+
+//go:embed favicon.ico
+var assets embed.FS
+
+func register(app *fiber.App, icon string) {
+	app.Use(favicon.New(favicon.Config{File: "/favicon.ico", FileSystem: http.FS(assets)}))
+	app.Use(favicon.New(favicon.Config{File: "/img/../favicon.ico", FileSystem: http.Dir("./public")}))
+	app.Use(favicon.New(favicon.Config{File: "./favicon.ico", FileSystem: http.Dir("./public")}))
+	app.Use(favicon.New(favicon.Config{File: "favicon.ico", FileSystem: http.FS(assets)}))
+	app.Use(favicon.New(favicon.Config{File: icon, FileSystem: http.FS(assets)}))
+	app.Use(favicon.New(favicon.Config{File: icon, FileSystem: http.Dir("./public")}))
+	app.Use(favicon.New(favicon.Config{File: "", FileSystem: http.FS(assets)}))
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateFaviconConfig(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"embed"
+	"os"
+	"path"
+	"strings"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/favicon"
+)
+
+//go:embed favicon.ico
+var assets embed.FS
+
+func register(app *fiber.App, icon string) {
+	app.Use(favicon.New(favicon.Config{File: "favicon.ico", FileSystem: assets}))
+	app.Use(favicon.New(favicon.Config{File: "favicon.ico", FileSystem: os.DirFS("./public")}))
+	app.Use(favicon.New(favicon.Config{File: "favicon.ico", FileSystem: os.DirFS("./public")}))
+	app.Use(favicon.New(favicon.Config{File: "favicon.ico", FileSystem: assets}))
+	app.Use(favicon.New(favicon.Config{File: strings.TrimPrefix(icon, "/"), FileSystem: assets}))
+	app.Use(favicon.New(favicon.Config{File: path.Clean("/" + icon)[1:], FileSystem: os.DirFS("./public")}))
+	app.Use(favicon.New(favicon.Config{File: "", FileSystem: assets}))
+}
+`, readFile(t, file))
+}

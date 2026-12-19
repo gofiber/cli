@@ -3,6 +3,9 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"path"
+	"regexp"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -13,7 +16,8 @@ import (
 
 // MigrateFaviconConfig turns the FileSystem of a config of the favicon middleware, an
 // http.FileSystem in v2, into the fs.FS of v3: the directory of http.Dir, or the file system
-// that http.FS wraps. A variable declared as an http.FileSystem gets a note.
+// that http.FS wraps, the File of the config becoming a path of it. A variable declared as
+// an http.FileSystem gets a note.
 func MigrateFaviconConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, migrateFaviconContent)
 	if err != nil {
@@ -40,6 +44,7 @@ func migrateFaviconContent(content string) string {
 		return content
 	}
 	m := &filesystemMigration{src: src, http: src.importName(netHTTPPath)}
+	f := &fsPaths{src: src, strings: src.importName(stringsPath), path: src.importName(pathPkgPath)}
 	parents := src.parents()
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		lit, ok := n.(*ast.CompositeLit)
@@ -53,6 +58,10 @@ func migrateFaviconContent(content string) string {
 		value := fieldValue(lit, i)
 		if fs := m.fs(value); fs != "" {
 			m.src.replace(value, fs)
+			if j, ok := configFields(lit)["File"]; ok {
+				dir := isPkgSelector(value.(*ast.CallExpr).Fun, m.http, "Dir") //nolint:errcheck,forcetypeassert // fs found the call
+				f.fsPath(fieldValue(lit, j), dir)
+			}
 		} else if m.isHTTPFileSystem(value) {
 			m.noteStmt(lit, parents, filesystemFSNote)
 		}
@@ -66,7 +75,60 @@ func migrateFaviconContent(content string) string {
 	if m.needCmp {
 		out = addImport(out, "cmp")
 	}
+	if f.needStrings {
+		out = addImport(out, pkgStrings)
+	}
+	if f.needPath {
+		out = addImport(out, "path")
+	}
 	return out
+}
+
+var pathPkgPath = regexp.MustCompile(`^path$`)
+
+// fsPaths changes the paths that an http.FileSystem of v2 opened into paths of the fs.FS
+// that takes its place.
+type fsPaths struct {
+	src                   *sourceEdits
+	strings, path         string // the names of the imports, "" when the file has none
+	needStrings, needPath bool
+}
+
+// fsPath makes file, a path that an http.FileSystem opened, a path of the fs.FS that takes
+// its place: http.FS opened it without its leading slash, and http.Dir, when dir is true, as
+// the clean path from its root, where an fs.FS opens neither a path with a leading slash. A
+// path known only at run time is changed in the same way when the app runs.
+func (f *fsPaths) fsPath(file ast.Expr, dir bool) {
+	if v, ok := stringValue(file); ok {
+		if v == "" {
+			return // no file to open
+		}
+		p := strings.TrimPrefix(v, "/")
+		if dir {
+			p = path.Clean("/" + v)[1:]
+		}
+		if p == "" {
+			p = "."
+		}
+		if p != v {
+			f.src.replace(file, strconv.Quote(p))
+		}
+		return
+	}
+	text := f.src.text(file)
+	if dir {
+		name := f.path
+		if name == "" {
+			name, f.needPath = "path", true
+		}
+		f.src.replace(file, name+`.Clean("/" + `+text+`)[1:]`)
+		return
+	}
+	name := f.strings
+	if name == "" {
+		name, f.needStrings = pkgStrings, true
+	}
+	f.src.replace(file, name+`.TrimPrefix(`+text+`, "/")`)
 }
 
 // isHTTPFileSystem reports whether e is a variable or parameter the file declares as an
