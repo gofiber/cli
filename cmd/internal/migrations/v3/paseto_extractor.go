@@ -93,6 +93,9 @@ func migratePasetoConfig(src *sourceEdits, lit *ast.CompositeLit, name string) b
 	lookupIdx, hasLookup := fields["TokenLookup"]
 	prefixIdx, hasPrefix := fields["TokenPrefix"]
 	if !hasLookup && !hasPrefix {
+		if hasLookupNote(src, lit) {
+			return false // the note of an earlier run stands for the TokenLookup it could not read
+		}
 		src.appendElement(lit, fieldExtractor+`: extractors.FromAuthHeader("")`)
 		return true
 	}
@@ -122,6 +125,22 @@ func migratePasetoConfig(src *sourceEdits, lit *ast.CompositeLit, name string) b
 		return elementEdit{}
 	})
 	return extractor != ""
+}
+
+// hasLookupNote reports whether lit holds the note that the migration of a TokenLookup it
+// could not read left in its place.
+func hasLookupNote(src *sourceEdits, lit *ast.CompositeLit) bool {
+	for _, group := range src.file.Comments {
+		if group.Pos() < lit.Lbrace || group.End() > lit.Rbrace {
+			continue
+		}
+		for _, c := range group.List {
+			if strings.HasPrefix(c.Text, todoLookup) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pasetoExtractor returns the Extractor that reads what the TokenLookup and the TokenPrefix

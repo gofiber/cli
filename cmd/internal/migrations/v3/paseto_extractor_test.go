@@ -84,6 +84,10 @@ var _ = pasetoware.New(pasetoware.Config{
 	assert.Contains(t, content, "// TODO: migrate TokenLookup: [2]string{strings.ToUpper(\"header\"), \"Authorization\"}")
 	assert.NotContains(t, content, "TokenPrefix")
 	assert.Contains(t, buf.String(), "Migrating paseto middleware configs")
+
+	// a second run leaves the config to the note: it gets no default Extractor
+	require.NoError(t, v3.MigratePasetoExtractor(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 func Test_MigratePasetoExtractor_CustomAlias(t *testing.T) {
