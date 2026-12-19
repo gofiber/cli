@@ -80,27 +80,27 @@ func parseForEditsResolved(content string) (*sourceEdits, bool) {
 // isFiberConfig reports whether e is a fiber.Config, as far as the file tells: a literal of
 // it, the Config of an app, or a variable or parameter the file declares as one. It needs
 // a file parsed with parseForEditsResolved.
-func isFiberConfig(e ast.Expr, fiber string) bool {
-	return isFiberConfigDepth(e, fiber, 0)
+func isFiberConfig(src *sourceEdits, e ast.Expr, fiber string) bool {
+	return isFiberConfigDepth(src, e, fiber, 0)
 }
 
-func isFiberConfigDepth(e ast.Expr, fiber string, depth int) bool {
+func isFiberConfigDepth(src *sourceEdits, e ast.Expr, fiber string, depth int) bool {
 	if depth > 8 {
 		return false
 	}
 	switch e := e.(type) {
 	case *ast.ParenExpr:
-		return isFiberConfigDepth(e.X, fiber, depth+1)
+		return isFiberConfigDepth(src, e.X, fiber, depth+1)
 	case *ast.StarExpr:
-		return isFiberConfigDepth(e.X, fiber, depth+1)
+		return isFiberConfigDepth(src, e.X, fiber, depth+1)
 	case *ast.UnaryExpr:
-		return e.Op == token.AND && isFiberConfigDepth(e.X, fiber, depth+1)
+		return e.Op == token.AND && isFiberConfigDepth(src, e.X, fiber, depth+1)
 	case *ast.CompositeLit:
 		return isPkgSelector(e.Type, fiber, "Config")
 	case *ast.CallExpr:
-		// app.Config()
+		// app.Config() of an app of Fiber, not the method Config of another type
 		sel, ok := e.Fun.(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == typeConfig && len(e.Args) == 0
+		return ok && sel.Sel.Name == typeConfig && len(e.Args) == 0 && isFiberAppReceiver(src, sel.X, fiber, depth+1)
 	case *ast.Ident:
 		if e.Obj == nil {
 			return false
@@ -114,7 +114,7 @@ func isFiberConfigDepth(e ast.Expr, fiber string, depth int) bool {
 			}
 			for i, n := range d.Names {
 				if n.Name == e.Name && i < len(d.Values) {
-					return isFiberConfigDepth(d.Values[i], fiber, depth+1)
+					return isFiberConfigDepth(src, d.Values[i], fiber, depth+1)
 				}
 			}
 		case *ast.AssignStmt:
@@ -123,10 +123,89 @@ func isFiberConfigDepth(e ast.Expr, fiber string, depth int) bool {
 			}
 			for i, l := range d.Lhs {
 				if id, ok := l.(*ast.Ident); ok && id.Name == e.Name {
-					return isFiberConfigDepth(d.Rhs[i], fiber, depth+1)
+					return isFiberConfigDepth(src, d.Rhs[i], fiber, depth+1)
 				}
 			}
 		}
+	}
+	return false
+}
+
+// isFiberAppReceiver reports whether e is an app of Fiber, as far as the file tells: a call
+// of fiber.New or of a function of the file that returns only a *fiber.App, the App of a
+// Ctx, a variable or parameter the file declares as a *fiber.App or makes so, or a field
+// the file declares as a *fiber.App. It needs a file parsed with parseForEditsResolved.
+func isFiberAppReceiver(src *sourceEdits, e ast.Expr, fiber string, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	isAppType := func(t ast.Expr) bool {
+		star, ok := t.(*ast.StarExpr)
+		return ok && isPkgSelector(star.X, fiber, "App")
+	}
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return isFiberAppReceiver(src, x.X, fiber, depth+1)
+	case *ast.CallExpr:
+		if isPkgSelector(x.Fun, fiber, funcNew) {
+			return true
+		}
+		// a function of the file whose only result is a *fiber.App
+		if id, ok := x.Fun.(*ast.Ident); ok && id.Obj != nil && id.Obj.Kind == ast.Fun {
+			fn, ok := id.Obj.Decl.(*ast.FuncDecl)
+			if !ok {
+				return false
+			}
+			results := fieldTypes(fn.Type.Results)
+			return len(results) == 1 && isAppType(results[0])
+		}
+		// c.App() of a Ctx
+		sel, ok := x.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "App" || len(x.Args) != 0 {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok || id.Obj == nil {
+			return false
+		}
+		field, ok := id.Obj.Decl.(*ast.Field)
+		if !ok {
+			return false
+		}
+		t := field.Type
+		if star, ok := t.(*ast.StarExpr); ok {
+			t = star.X
+		}
+		return isPkgSelector(t, fiber, "Ctx")
+	case *ast.Ident:
+		if x.Obj == nil {
+			return false
+		}
+		switch d := x.Obj.Decl.(type) {
+		case *ast.Field:
+			return isAppType(d.Type)
+		case *ast.ValueSpec:
+			if d.Type != nil {
+				return isAppType(d.Type)
+			}
+			if len(d.Values) == len(d.Names) {
+				for i, n := range d.Names {
+					if n.Name == x.Name {
+						return isFiberAppReceiver(src, d.Values[i], fiber, depth+1)
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if len(d.Lhs) == len(d.Rhs) {
+				for i, l := range d.Lhs {
+					if id, ok := l.(*ast.Ident); ok && id.Name == x.Name {
+						return isFiberAppReceiver(src, d.Rhs[i], fiber, depth+1)
+					}
+				}
+			}
+		}
+	case *ast.SelectorExpr:
+		return identHasFiberType(src.content, x.Sel.Name, "App")
 	}
 	return false
 }

@@ -55,7 +55,7 @@ func migrateTrustedProxyContent(content string) string {
 		case *ast.SelectorExpr:
 			// A field of a config the file declares as a fiber.Config, not a field of
 			// the project's own type that shares the name.
-			if !isFiberConfig(n.X, fiber) {
+			if !isFiberConfig(src, n.X, fiber) {
 				return true
 			}
 			switch n.Sel.Name {

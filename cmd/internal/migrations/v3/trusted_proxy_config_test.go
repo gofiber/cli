@@ -188,3 +188,53 @@ func newApp(cfg settings, base fiber.Config) *fiber.App {
 }
 `, readFile(t, file))
 }
+
+// A method Config of the project's own type is not the Config of an app: the fields of what
+// it returns keep their names. The Config of an app the file shows is migrated.
+func Test_MigrateTrustedProxyConfig_ConfigOfOtherType(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+type settings struct {
+	TrustedProxies       []string
+	CompressedFileSuffix string
+}
+
+type Server struct{ cfg settings }
+
+func (s *Server) Config() *settings { return &s.cfg }
+
+type handler struct{ app *fiber.App }
+
+func newApp() *fiber.App { return fiber.New() }
+
+func run(srv *Server, h handler, c fiber.Ctx) {
+	_ = srv.Config().TrustedProxies
+	srv.Config().CompressedFileSuffix = ".gz"
+	_ = h.app.Config().EnableTrustedProxyCheck
+	_ = c.App().Config().TrustedProxies
+	_ = fiber.New().Config().TrustedProxies
+	app := newApp()
+	_ = app.Config().TrustedProxies
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateTrustedProxyConfig(newCmd(&buf), dir, nil, nil))
+	require.NoError(t, v3.MigrateAppConfigFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `
+	_ = srv.Config().TrustedProxies
+	srv.Config().CompressedFileSuffix = ".gz"
+	_ = h.app.Config().TrustProxy
+	_ = c.App().Config().TrustProxyConfig.Proxies
+	_ = fiber.New().Config().TrustProxyConfig.Proxies
+	app := newApp()
+	_ = app.Config().TrustProxyConfig.Proxies
+`)
+}
