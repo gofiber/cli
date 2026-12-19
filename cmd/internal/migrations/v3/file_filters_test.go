@@ -56,7 +56,8 @@ func TestAPI(t *testing.T) {
 }
 `,
 	})
-	internal.SetFileFilters([]string{"routes.go", "tests/*"}, nil)
+	// filepath.Match takes the separator of the system, as the relative paths have it
+	internal.SetFileFilters([]string{"routes.go", filepath.Join("tests", "*")}, nil)
 	defer internal.SetFileFilters(nil, nil)
 
 	var buf bytes.Buffer
