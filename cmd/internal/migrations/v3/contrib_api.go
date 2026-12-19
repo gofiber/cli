@@ -237,10 +237,10 @@ func migrateContribAPIContent(content string, f contribAPIFile) string {
 			case isPkgSelector(n.Fun, i18n, funcNew):
 				use := i18nUse(parents, n)
 				switch {
-				case use == nil:
-					// a translator already, or a handler that the migration cannot follow
-				case f.translator != "":
+				case use != nil && f.translator != "":
 					useI18nTranslator(src, n, use, parents[use], i18n, f.translator)
+				case use == nil && isI18nTranslator(src, parents, n, i18n):
+					// a translator of v3 already
 				default:
 					note(n, contribI18nNote)
 				}
@@ -284,6 +284,47 @@ func migrateContribAPIContent(content string, f contribAPIFile) string {
 		out = addImport(out, fiberV3Path)
 	}
 	return out
+}
+
+// isI18nTranslator reports whether the call of New of the i18n of contrib makes a translator of
+// v3: the value of a variable that the file declares of the type of the translator, as the
+// migration does, or whose Localize or MustLocalize the file calls.
+func isI18nTranslator(src *sourceEdits, parents map[ast.Node]ast.Node, newCall *ast.CallExpr, i18n string) bool {
+	var name string
+	switch p := parents[newCall].(type) {
+	case *ast.AssignStmt:
+		if len(p.Lhs) != 1 || len(p.Rhs) != 1 {
+			return false
+		}
+		id, ok := p.Lhs[0].(*ast.Ident)
+		if !ok {
+			return false
+		}
+		name = id.Name
+	case *ast.ValueSpec:
+		if len(p.Names) != 1 || len(p.Values) != 1 {
+			return false
+		}
+		name = p.Names[0].Name
+	default:
+		return false
+	}
+	translator := false
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.ValueSpec:
+			star, ok := n.Type.(*ast.StarExpr)
+			if ok && isPkgSelector(star.X, i18n, "I18n") && slices.ContainsFunc(n.Names, func(id *ast.Ident) bool { return id.Name == name }) {
+				translator = true
+			}
+		case *ast.SelectorExpr:
+			if x, ok := n.X.(*ast.Ident); ok && x.Name == name && (n.Sel.Name == "Localize" || n.Sel.Name == "MustLocalize") {
+				translator = true
+			}
+		}
+		return !translator
+	})
+	return translator
 }
 
 // useI18nTranslator puts the translator of the package in the place of the i18n middleware that

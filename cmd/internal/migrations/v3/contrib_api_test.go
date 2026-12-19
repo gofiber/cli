@@ -3,6 +3,7 @@ package v3_test
 import (
 	"bytes"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -166,6 +167,56 @@ func New() *fiber.App {
 	assert.Equal(t, app, readFile(t, filepath.Join(dir, "app.go")))
 	assert.Equal(t, handlers, readFile(t, filepath.Join(dir, "handlers.go")))
 	assert.Equal(t, other, readFile(t, filepath.Join(dir, "other", "other.go")))
+}
+
+// An i18n middleware that the migration cannot follow to a Use of its own keeps a note: v3's
+// New makes a translator, no handler. A translator of v3, which the migration wrote or the code
+// reads, gets none.
+func Test_MigrateContribAPI_I18nOtherShapes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	fiberi18n "github.com/gofiber/contrib/v3/i18n"
+	"github.com/gofiber/fiber/v3"
+)
+
+func I18n() fiber.Handler {
+	return fiberi18n.New(&fiberi18n.Config{})
+}
+
+func setup(app *fiber.App) {
+	mw := fiberi18n.New(&fiberi18n.Config{})
+	app.Use(mw)
+	app.Group("/api", fiberi18n.New(&fiberi18n.Config{}))
+}
+
+func v3style(c fiber.Ctx) error {
+	t := fiberi18n.New(&fiberi18n.Config{})
+	msg, err := t.Localize(c, "welcome")
+	if err != nil {
+		return err
+	}
+	return c.SendString(msg)
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	note := "// TODO: the i18n of contrib for v3 is no middleware: New makes a translator, which Localize and MustLocalize are methods of\n"
+	assert.Contains(t, content, "\t"+note+"\treturn fiberi18n.New(&fiberi18n.Config{})\n")
+	assert.Contains(t, content, "\t"+note+"\tmw := fiberi18n.New(&fiberi18n.Config{})\n")
+	assert.Contains(t, content, "\t"+note+"\tapp.Group(\"/api\", fiberi18n.New(&fiberi18n.Config{}))\n")
+	assert.Contains(t, content, "\tt := fiberi18n.New(&fiberi18n.Config{})\n\tmsg, err := t.Localize(c, \"welcome\")\n")
+	assert.Equal(t, 3, strings.Count(content, "TODO"))
+
+	require.NoError(t, v3.MigrateContribAPI(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 // The sentry of contrib for v3 brings a sentry-go without the extras of a scope to the whole
