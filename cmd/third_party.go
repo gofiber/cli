@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,15 +15,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Masterminds/semver/v3"
+	mmsemver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/modfile"
+	modpath "golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 
 	"github.com/gofiber/cli/cmd/internal"
 )
 
 var (
 	latestContribVersionFn  = latestContribVersion
-	latestStorageVersionFn  = func(module, major string) string { return latestThirdPartyVersion("storage", module, major) }
+	latestStorageVersionFn  = latestStorageVersion
 	latestTemplateVersionFn = func(module, major string) string { return latestThirdPartyVersion("template", module, major) }
 )
 
@@ -77,7 +82,7 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 			if latest == "" {
 				continue
 			}
-			base, err := semver.NewVersion(strings.TrimPrefix(latest, "v"))
+			base, err := mmsemver.NewVersion(strings.TrimPrefix(latest, "v"))
 			if err != nil {
 				return false, fmt.Errorf("parse version: %w", err)
 			}
@@ -111,31 +116,21 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 		return false, fmt.Errorf("refresh imports: %w", err)
 	}
 
-	modFile := filepath.Join(cwd, "go.mod")
-	b, err := os.ReadFile(modFile) // #nosec G304
-	if err != nil && !os.IsNotExist(err) {
-		return false, fmt.Errorf("read go.mod: %w", err)
-	}
-	changedMod := false
-	if err == nil {
-		content := string(b)
-		for mod, ver := range versions {
-			major := majorFromVersion(ver)
-			newLine := fmt.Sprintf(`${1}%s%s %s`, contribModulePrefix+mod, majorPath(major), ver)
-			for _, oldModule := range internal.ContribModuleAliases(mod) {
-				re := regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*(?:require\s+)?)github.com/gofiber/contrib/(?:v\d+/)?%s(?:/v\d+)?\s+v[\w\.-]+`, regexp.QuoteMeta(oldModule)))
-				replaced := re.ReplaceAllString(content, newLine)
-				if replaced != content {
-					content = replaced
-					changedMod = true
-				}
-			}
+	contribModule := regexp.MustCompile(`^github\.com/gofiber/contrib/(?:v\d+/)?([a-zA-Z0-9_]+)(?:/v\d+)?$`)
+	changedMod, err := updateGoModRequirements(cwd, func(path string) (string, string, bool) {
+		m := contribModule.FindStringSubmatch(path)
+		if m == nil {
+			return "", "", false
 		}
-		if changedMod {
-			if err := os.WriteFile(modFile, []byte(content), 0o600); err != nil {
-				return false, fmt.Errorf("write go.mod: %w", err)
-			}
+		mod := internal.NormalizeContribModule(m[1])
+		ver, ok := versions[mod]
+		if !ok {
+			return "", "", false
 		}
+		return contribModulePrefix + mod + majorPath(majorFromVersion(ver)), ver, true
+	})
+	if err != nil {
+		return false, err
 	}
 
 	if changed || changedMod {
@@ -214,7 +209,10 @@ func majorPath(major string) string {
 	return "/" + major
 }
 
-func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latestFn func(string, string) string) (bool, error) {
+// refreshThirdParty moves the modules of a repository of gofiber that the project uses to the
+// releases that latestFn returns, at the majors the project uses. latestFn also returns lines
+// that tell of the newer releases it skipped.
+func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latestFn func(string, string) (string, []string)) (bool, error) {
 	modules, err := findThirdPartyModules(cwd, repo)
 	if err != nil {
 		return false, fmt.Errorf("find modules: %w", err)
@@ -224,14 +222,17 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latest
 	}
 
 	versions := make(map[string]string, len(modules))
-	for mod, curMajor := range modules {
-		latest := latestFn(mod, curMajor)
+	for _, mod := range slices.Sorted(maps.Keys(modules)) {
+		latest, skipped := latestFn(mod, modules[mod])
+		for _, line := range skipped {
+			cmd.Println(line)
+		}
 		if latest == "" {
 			continue
 		}
 		ver := latest
 		if hash != "" {
-			base, err := semver.NewVersion(strings.TrimPrefix(latest, "v"))
+			base, err := mmsemver.NewVersion(strings.TrimPrefix(latest, "v"))
 			if err != nil {
 				return false, fmt.Errorf("parse version: %w", err)
 			}
@@ -265,29 +266,20 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string, latest
 		return false, fmt.Errorf("refresh imports: %w", err)
 	}
 
-	modFile := filepath.Join(cwd, "go.mod")
-	b, err := os.ReadFile(modFile) // #nosec G304
-	if err != nil && !os.IsNotExist(err) {
-		return false, fmt.Errorf("read go.mod: %w", err)
-	}
-	changedMod := false
-	if err == nil {
-		content := string(b)
-		for mod, ver := range versions {
-			major := majorFromVersion(ver)
-			re := regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*(?:require\s+)?)github.com/gofiber/%s/%s(?:/v\d+)?\s+v[\w\.-]+`, regexp.QuoteMeta(repo), regexp.QuoteMeta(mod)))
-			newLine := fmt.Sprintf(`${1}github.com/gofiber/%s/%s%s %s`, repo, mod, majorPath(major), ver)
-			replaced := re.ReplaceAllString(content, newLine)
-			if replaced != content {
-				content = replaced
-				changedMod = true
-			}
+	reModule := regexp.MustCompile(fmt.Sprintf(`^github\.com/gofiber/%s/([a-zA-Z0-9_]+)(?:/v\d+)?$`, regexp.QuoteMeta(repo)))
+	changedMod, err := updateGoModRequirements(cwd, func(path string) (string, string, bool) {
+		m := reModule.FindStringSubmatch(path)
+		if m == nil {
+			return "", "", false
 		}
-		if changedMod {
-			if err := os.WriteFile(modFile, []byte(content), 0o600); err != nil {
-				return false, fmt.Errorf("write go.mod: %w", err)
-			}
+		ver, ok := versions[m[1]]
+		if !ok {
+			return "", "", false
 		}
+		return fmt.Sprintf("github.com/gofiber/%s/%s%s", repo, m[1], majorPath(majorFromVersion(ver))), ver, true
+	})
+	if err != nil {
+		return false, err
 	}
 
 	if changed || changedMod {
@@ -301,7 +293,195 @@ func refreshStorage(cmd *cobra.Command, cwd, hash string) (bool, error) {
 }
 
 func refreshTemplates(cmd *cobra.Command, cwd, hash string) (bool, error) {
-	return refreshThirdParty(cmd, cwd, hash, "template", "template", latestTemplateVersionFn)
+	return refreshThirdParty(cmd, cwd, hash, "template", "template", func(module, major string) (string, []string) {
+		return latestTemplateVersionFn(module, major), nil
+	})
+}
+
+// updateGoModRequirements rewrites the requirements of the go.mod of cwd that target maps to a
+// module and a release. Only the require directives change: a line of a replace or an exclude
+// block reads the same, which is why the go.mod parser finds them. A requirement of a newer
+// release of the same module stays, and a second requirement of a module goes.
+func updateGoModRequirements(cwd string, target func(path string) (newPath, version string, ok bool)) (bool, error) {
+	modFile := filepath.Join(cwd, "go.mod")
+	b, err := os.ReadFile(modFile) // #nosec G304
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read go.mod: %w", err)
+	}
+	content := string(b)
+	file, err := modfile.ParseLax(modFile, b, nil)
+	if err != nil {
+		return false, fmt.Errorf("parse go.mod: %w", err)
+	}
+
+	type edit struct {
+		text       string
+		start, end int
+	}
+	var edits []edit
+	required := map[string]bool{}
+	for _, req := range file.Require {
+		newPath, version, ok := target(req.Mod.Path)
+		if !ok {
+			continue
+		}
+		if required[newPath] {
+			start := strings.LastIndexByte(content[:req.Syntax.Start.Byte], '\n') + 1
+			end := len(content)
+			if i := strings.IndexByte(content[req.Syntax.End.Byte:], '\n'); i >= 0 {
+				end = req.Syntax.End.Byte + i + 1
+			}
+			edits = append(edits, edit{start: start, end: end})
+			continue
+		}
+		required[newPath] = true
+		if newPath == req.Mod.Path && semver.Compare(req.Mod.Version, version) >= 0 {
+			continue
+		}
+		verb := ""
+		if !req.Syntax.InBlock {
+			verb = "require "
+		}
+		edits = append(edits, edit{start: req.Syntax.Start.Byte, end: req.Syntax.End.Byte, text: verb + newPath + " " + version})
+	}
+	if len(edits) == 0 {
+		return false, nil
+	}
+	// from the last edit to the first, so that the offsets of the others hold
+	for _, e := range slices.Backward(edits) {
+		content = content[:e.start] + e.text + content[e.end:]
+	}
+	if err := os.WriteFile(modFile, []byte(content), 0o600); err != nil {
+		return false, fmt.Errorf("write go.mod: %w", err)
+	}
+	return true, nil
+}
+
+// maxStorageReleases bounds the releases of a module of gofiber/storage that the refresh reads
+// the go.mod of.
+const maxStorageReleases = 50
+
+// latestStorageVersion returns the newest release of a module of gofiber/storage, at the major
+// the project uses, that go mod tidy can resolve, and lines that tell of the newer releases it
+// skipped. Releases of gofiber/storage require modules of the repository, such as its
+// testhelpers, at versions that were never published: go mod tidy cannot resolve them.
+func latestStorageVersion(module, major string) (string, []string) {
+	path := "github.com/gofiber/storage/" + module
+	if major != "" {
+		path += "/" + major
+	}
+	releases := moduleReleases(path)
+	if len(releases) == 0 {
+		return latestThirdPartyVersion("storage", module, major), nil
+	}
+
+	published := map[string]bool{}
+	skippedFor := map[string][]string{}
+	var missing []string
+	version := ""
+	for i, v := range releases {
+		if i == maxStorageReleases {
+			break
+		}
+		req := unpublishedStorageRequirement(path, v, published)
+		if req == "" {
+			version = v
+			break
+		}
+		if _, ok := skippedFor[req]; !ok {
+			missing = append(missing, req)
+		}
+		skippedFor[req] = append(skippedFor[req], v)
+	}
+
+	lines := make([]string, 0, len(missing)+1)
+	for _, req := range missing {
+		vs := skippedFor[req] // from the newest to the oldest
+		if len(vs) == 1 {
+			lines = append(lines, fmt.Sprintf("Skipping %s %s: it requires %s, which the Go module proxy does not have", path, vs[0], req))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("Skipping %d releases of %s, %s to %s: they require %s, which the Go module proxy does not have",
+			len(vs), path, vs[len(vs)-1], vs[0], req))
+	}
+	if version == "" && len(lines) > 0 {
+		lines = append(lines, fmt.Sprintf("No release of %s resolves: it stays as the project requires it", path))
+	}
+	return version, lines
+}
+
+// unpublishedStorageRequirement returns the first requirement of release version of the module
+// at path, among the modules of gofiber/storage, that the Go module proxy does not have, as
+// "path version", or "" if there is none. published remembers what the proxy answered. A
+// release whose go.mod cannot be read, or a requirement the proxy gives no clear answer for,
+// counts as one that resolves.
+func unpublishedStorageRequirement(path, version string, published map[string]bool) string {
+	b, status, err := proxyGET(path, version, ".mod")
+	if err != nil || status != http.StatusOK {
+		return ""
+	}
+	file, err := modfile.ParseLax("go.mod", b, nil)
+	if err != nil {
+		return ""
+	}
+	for _, req := range file.Require {
+		if req.Mod.Path != "github.com/gofiber/storage" && !strings.HasPrefix(req.Mod.Path, "github.com/gofiber/storage/") {
+			continue
+		}
+		key := req.Mod.Path + " " + req.Mod.Version
+		ok, known := published[key]
+		if !known {
+			_, status, err := proxyGET(req.Mod.Path, req.Mod.Version, ".info")
+			ok = err != nil || (status != http.StatusNotFound && status != http.StatusGone)
+			published[key] = ok
+		}
+		if !ok {
+			return key
+		}
+	}
+	return ""
+}
+
+// moduleReleases returns the releases of the module at path that the Go module proxy lists,
+// from the newest to the oldest, without pre-releases.
+func moduleReleases(path string) []string {
+	b, status, err := proxyGET(path, "", "list")
+	if err != nil || status != http.StatusOK {
+		return nil
+	}
+	var releases []string
+	for v := range strings.FieldsSeq(string(b)) {
+		if semver.IsValid(v) && semver.Prerelease(v) == "" && semver.Build(v) == "" {
+			releases = append(releases, v)
+		}
+	}
+	slices.SortFunc(releases, func(a, b string) int { return semver.Compare(b, a) })
+	return releases
+}
+
+// proxyGET asks the Go module proxy for the file of the module at path: the list of its
+// versions, with an empty version, or the .info or .mod of a version.
+func proxyGET(path, version, file string) ([]byte, int, error) {
+	escaped, err := modpath.EscapePath(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("escape %s: %w", path, err)
+	}
+	url := "https://proxy.golang.org/" + escaped + "/@v/"
+	if version == "" {
+		url += file
+	} else {
+		v, err := modpath.EscapeVersion(version)
+		if err != nil {
+			return nil, 0, fmt.Errorf("escape %s: %w", version, err)
+		}
+		url += v + file
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return cachedGET(ctx, url, nil)
 }
 
 func findThirdPartyModules(cwd, repo string) (map[string]string, error) {

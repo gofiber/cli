@@ -53,7 +53,11 @@ its module for v3 whose `go.mod` requires no newer Fiber than the target of `--t
 Each module of [gofiber/storage](https://github.com/gofiber/storage) moves to the
 first release that implements the `fiber.Storage` of v3 and that `go mod tidy` can
 resolve; a newer release, or a newer major, that the project requires already stays.
-`--third-party` refreshes them to their latest releases afterwards.
+`--third-party` refreshes them to their latest releases afterwards, and never to an older
+release than the project requires. For gofiber/storage, that is the newest release whose
+`go.mod` requires no module of gofiber/storage that the Go module proxy lacks: some
+releases require a version of its `testhelpers` that was never published, which `go mod
+tidy` cannot resolve. The run lists the releases it skipped.
 
 The standalone jwt middleware of v2, `github.com/gofiber/jwt`, moves to the jwt middleware
 of contrib, which gives a token of golang-jwt v5 where the standalone one gave one of v4. In

@@ -52,6 +52,50 @@ require github.com/gofiber/contrib/v3/monitor v1.0.0
 	assert.Contains(t, string(gm), "github.com/gofiber/contrib/v3/monitor v1.2.3")
 }
 
+// A line of a replace block of contrib reads like a requirement, and stays.
+func Test_refreshContrib_KeepsReplaces(t *testing.T) {
+	dir := t.TempDir()
+	mainSrc := `package main
+
+import _ "github.com/gofiber/contrib/v3/monitor"
+
+func main(){}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600))
+	modSrc := `module test
+
+require github.com/gofiber/contrib/v3/monitor v1.0.0
+
+replace (
+	github.com/gofiber/contrib/v3/monitor v1.0.0 => ../monitor
+)
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0o600))
+
+	old := latestContribVersionFn
+	latestContribVersionFn = func(string) string { return "v1.2.0" }
+	defer func() { latestContribVersionFn = old }()
+
+	c := &cobra.Command{}
+	var buf bytes.Buffer
+	c.SetOut(&buf)
+	c.SetIn(strings.NewReader("\n"))
+
+	changed, err := refreshContrib(c, dir, "")
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	gm, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, `module test
+
+require github.com/gofiber/contrib/v3/monitor v1.2.0
+
+replace (
+	github.com/gofiber/contrib/v3/monitor v1.0.0 => ../monitor
+)
+`, string(gm))
+}
+
 func Test_refreshContrib_RenamedModule(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -248,7 +292,7 @@ require github.com/gofiber/storage/redis v1.0.0
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0o600))
 
 	old := latestStorageVersionFn
-	latestStorageVersionFn = func(string, string) string { return "v2.3.4" }
+	latestStorageVersionFn = func(string, string) (string, []string) { return "v2.3.4", nil }
 	defer func() { latestStorageVersionFn = old }()
 
 	c := &cobra.Command{}
@@ -266,6 +310,120 @@ require github.com/gofiber/storage/redis v1.0.0
 	gm, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
 	require.NoError(t, err)
 	assert.Contains(t, string(gm), "github.com/gofiber/storage/redis/v2 v2.3.4")
+}
+
+// Releases of gofiber/storage require modules of the repository, such as its testhelpers, at
+// versions that were never published, which go mod tidy cannot resolve: the refresh takes the
+// newest release whose requirements resolve, and says which ones it skipped.
+func Test_latestStorageVersion_SkipsUnresolvableReleases(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+	clearHTTPCache()
+	t.Cleanup(clearHTTPCache)
+
+	const proxy = "https://proxy.golang.org/github.com/gofiber/storage/"
+	broken := "module github.com/gofiber/storage/mysql/v2\n\ngo 1.24\n\nrequire github.com/gofiber/storage/testhelpers/tck v1.0.0\n\nreplace github.com/gofiber/storage/testhelpers/tck => ../testhelpers/tck\n"
+	httpmock.RegisterResponder(http.MethodGet, proxy+"mysql/v2/@v/list", httpmock.NewStringResponder(200, "v2.2.0\nv2.4.7\nv2.3.0\nv2.5.0-rc.1\nv2.1.0\n"))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"mysql/v2/@v/v2.4.7.mod", httpmock.NewStringResponder(200, broken))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"mysql/v2/@v/v2.3.0.mod", httpmock.NewStringResponder(200, broken))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"mysql/v2/@v/v2.2.0.mod", httpmock.NewStringResponder(200,
+		"module github.com/gofiber/storage/mysql/v2\n\ngo 1.23\n\nrequire (\n\tgithub.com/go-sql-driver/mysql v1.9.0\n\tgithub.com/gofiber/storage/testhelpers/tck v0.1.0\n)\n"))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"testhelpers/tck/@v/v1.0.0.info", httpmock.NewStringResponder(404, "not found"))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"testhelpers/tck/@v/v0.1.0.info", httpmock.NewStringResponder(200, `{"Version":"v0.1.0"}`))
+
+	version, skipped := latestStorageVersion("mysql", "v2")
+	assert.Equal(t, "v2.2.0", version)
+	assert.Equal(t, []string{"Skipping 2 releases of github.com/gofiber/storage/mysql/v2, v2.3.0 to v2.4.7: they require github.com/gofiber/storage/testhelpers/tck v1.0.0, which the Go module proxy does not have"}, skipped)
+	assert.Equal(t, 1, httpmock.GetCallCountInfo()["GET "+proxy+"testhelpers/tck/@v/v1.0.0.info"])
+}
+
+// No release that resolves: the module stays as the project requires it.
+func Test_latestStorageVersion_NoReleaseResolves(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+	clearHTTPCache()
+	t.Cleanup(clearHTTPCache)
+
+	const proxy = "https://proxy.golang.org/github.com/gofiber/storage/"
+	httpmock.RegisterResponder(http.MethodGet, proxy+"valkey/@v/list", httpmock.NewStringResponder(200, "v0.2.0\n"))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"valkey/@v/v0.2.0.mod", httpmock.NewStringResponder(200,
+		"module github.com/gofiber/storage/valkey\n\nrequire github.com/gofiber/storage/testhelpers/redis v0.0.0-00010101000000-000000000000\n"))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"testhelpers/redis/@v/v0.0.0-00010101000000-000000000000.info", httpmock.NewStringResponder(410, "gone"))
+
+	version, skipped := latestStorageVersion("valkey", "")
+	assert.Empty(t, version)
+	assert.Equal(t, []string{
+		"Skipping github.com/gofiber/storage/valkey v0.2.0: it requires github.com/gofiber/storage/testhelpers/redis v0.0.0-00010101000000-000000000000, which the Go module proxy does not have",
+		"No release of github.com/gofiber/storage/valkey resolves: it stays as the project requires it",
+	}, skipped)
+}
+
+// The refresh moves the requirements only: a line of a replace or an exclude block reads the
+// same, and stays. A newer release that the project requires already stays too.
+func Test_refreshStorage_KeepsNewerReleasesAndOtherDirectives(t *testing.T) {
+	dir := t.TempDir()
+	mainSrc := `package main
+
+import (
+	_ "github.com/gofiber/storage/mysql/v2"
+	_ "github.com/gofiber/storage/redis/v3"
+)
+
+func main(){}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600))
+	modSrc := `module test
+
+require (
+	github.com/gofiber/storage/mysql/v2 v2.4.7
+	github.com/gofiber/storage/redis/v3 v3.4.1 // indirect
+)
+
+replace (
+	github.com/gofiber/storage/redis/v3 v3.4.1 => ../redis
+)
+
+exclude (
+	github.com/gofiber/storage/redis/v3 v3.5.0
+)
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modSrc), 0o600))
+
+	old := latestStorageVersionFn
+	latestStorageVersionFn = func(module, _ string) (string, []string) {
+		if module == "mysql" {
+			return "v2.2.0", []string{"Skipping github.com/gofiber/storage/mysql/v2 v2.4.7: it requires github.com/gofiber/storage/testhelpers/tck v1.0.0, which the Go module proxy does not have"}
+		}
+		return "v3.6.6", nil
+	}
+	defer func() { latestStorageVersionFn = old }()
+
+	c := &cobra.Command{}
+	var buf bytes.Buffer
+	c.SetOut(&buf)
+
+	changed, err := refreshStorage(c, dir, "")
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	gm, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, `module test
+
+require (
+	github.com/gofiber/storage/mysql/v2 v2.4.7
+	github.com/gofiber/storage/redis/v3 v3.6.6 // indirect
+)
+
+replace (
+	github.com/gofiber/storage/redis/v3 v3.4.1 => ../redis
+)
+
+exclude (
+	github.com/gofiber/storage/redis/v3 v3.5.0
+)
+`, string(gm))
+	assert.Contains(t, buf.String(), "Skipping github.com/gofiber/storage/mysql/v2 v2.4.7: it requires github.com/gofiber/storage/testhelpers/tck v1.0.0, which the Go module proxy does not have\n")
+	assert.Contains(t, buf.String(), "Refreshing storage packages\n")
 }
 
 func Test_refreshTemplates(t *testing.T) {
