@@ -465,7 +465,8 @@ func message() string { return jwtware.ErrJWTMissingOrMalformed.Error() }
 }
 
 // The standalone jwt module of the v2 era took the key itself and its method apart, where the
-// jwt of contrib takes a SigningKey that holds both, and gives the token of golang-jwt v5.
+// jwt of contrib takes a SigningKey that holds both. Its golang-jwt v4 moved to v5 before, in
+// MigrateGolangJWT.
 func Test_MigrateJWTExtractor_LegacyConfig(t *testing.T) {
 	t.Parallel()
 
@@ -475,7 +476,7 @@ func Test_MigrateJWTExtractor_LegacyConfig(t *testing.T) {
 import (
 	jwtware "github.com/gofiber/contrib/v3/jwt"
 	"github.com/gofiber/fiber/v3"
-	"github.com/golang-jwt/jwt/v4"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 const secret = "secret"
@@ -501,7 +502,6 @@ var _ jwt.MapClaims
 	assert.Contains(t, content, "\t\tSigningKey: jwtware.SigningKey{JWTAlg: \"HS256\", Key: []byte(secret)},\n")
 	assert.NotContains(t, content, "SigningMethod")
 	assert.Contains(t, content, "\tapp.Use(jwtware.New(jwtware.Config{SigningKey: jwtware.SigningKey{Key: []byte(secret)}}))\n\tapp.Use(jwtware.New(jwtware.Config{JWKSetURLs: []string{\"https://example.com/.well-known/jwks.json\"}}))\n")
-	assert.Contains(t, content, "\t// TODO: the jwt of contrib for v3 gives a token of golang-jwt v5: check the changes of v5 to this code\n\t\"github.com/golang-jwt/jwt/v5\"\n")
 
 	require.NoError(t, v3.MigrateJWTExtractor(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))

@@ -67,6 +67,8 @@ var Migrations = []Migration{
 			v3migrations.MigrateCORSConfig,
 			v3migrations.MigrateCSRFConfig,
 			v3migrations.MigrateMonitorImport,
+			// golang-jwt moves before contrib takes the imports of the standalone jwt module away
+			v3migrations.MigrateGolangJWT,
 			v3migrations.MigrateSwaggerPackages,
 			v3migrations.MigrateContribPackages,
 			v3migrations.MigrateUtilsImport,

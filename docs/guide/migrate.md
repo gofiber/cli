@@ -55,6 +55,11 @@ first release that implements the `fiber.Storage` of v3 and that `go mod tidy` c
 resolve; a newer release, or a newer major, that the project requires already stays.
 `--third-party` refreshes them to their latest releases afterwards.
 
+The standalone jwt middleware of v2, `github.com/gofiber/jwt`, moves to the jwt middleware
+of contrib, which gives a token of golang-jwt v5 where the standalone one gave one of v4. In
+each Go module that used it, every import of `github.com/golang-jwt/jwt/v4` moves to v5,
+with a `// TODO:` note above it.
+
 A `replace` of a module that moves to a new path stays in `go.mod` as it was, with a
 `// TODO:` note above it that names the new path: it points at a copy or a fork of the
 module for v2, which does not stand in for the module for v3. Port the copy to v3 and

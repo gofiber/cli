@@ -18,9 +18,6 @@ import (
 // module of v3, and the standalone jwt modules of the v2 era.
 var jwtImportPath = regexp.MustCompile(`^github\.com/gofiber/(?:contrib(?:/v\d+)?/)?jwt(?:/v\d+)?$`)
 
-// golangJWTNote is put above the import of golang-jwt v4 that becomes one of v5.
-const golangJWTNote = "// TODO: the jwt of contrib for v3 gives a token of golang-jwt v5: check the changes of v5 to this code"
-
 const (
 	extractorsPath = "github.com/gofiber/fiber/v3/extractors"
 	fieldExtractor = "Extractor"
@@ -64,14 +61,6 @@ func migrateJWTExtractorContent(content string) string {
 	name := src.importNameAs(jwtImportPath, legacyJWTName)
 	if name == "" {
 		return content
-	}
-
-	// the jwt of contrib for v3 gives a token of golang-jwt v5
-	for _, spec := range src.file.Imports {
-		if spec.Path.Value == `"github.com/golang-jwt/jwt/v4"` {
-			src.replace(spec.Path, `"github.com/golang-jwt/jwt/v5"`)
-			src.noteAbove(spec, golangJWTNote)
-		}
 	}
 
 	parents := src.parents()
