@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -98,13 +99,29 @@ type listenerFile struct {
 	test  bool
 }
 
-// listenerGroup is what the files of programs, or those of tests, hold of the settings of
-// apps listened in another file, and of the Listen calls that no app of their own file
-// accounts for. The two groups never mix: an app made in a test is not listened by the
-// program.
+// listenerGroup is what the files of a package hold of the settings of apps listened in another
+// file, and of the Listen calls that no app of their own file accounts for.
 type listenerGroup struct {
 	orphans   map[string]listenerSettings
 	receivers map[string]bool
+}
+
+// listenerScope is what the files of programs, or those of tests, hold: the group of each
+// package, and whether a Listen that no app of its file accounts for is in any of them. The two
+// scopes never mix: an app made in a test is not listened by the program.
+type listenerScope struct {
+	pkgs      map[string]*listenerGroup
+	receivers bool
+}
+
+// group returns the group of the package key.
+func (sc *listenerScope) group(key string) *listenerGroup {
+	g := sc.pkgs[key]
+	if g == nil {
+		g = &listenerGroup{orphans: map[string]listenerSettings{}, receivers: map[string]bool{}}
+		sc.pkgs[key] = g
+	}
+	return g
 }
 
 // orphanAction is what is done with the settings of an app listened in another file.
@@ -116,7 +133,10 @@ const (
 	orphanNote                      // leave a TODO: nothing says which Listen is whose
 )
 
-func (g *listenerGroup) action() (orphanAction, listenerSettings) {
+// action returns what is done with the settings of an app of the package listened in another
+// file: they move only to the one Listen of the package that no app accounts for. A Listen of
+// another package may be one of anything, so there the settings are left as a note.
+func (g *listenerGroup) action(anyReceivers bool) (orphanAction, listenerSettings) {
 	if len(g.orphans) == 1 && len(g.receivers) == 1 {
 		for _, s := range g.orphans {
 			if s.portable() {
@@ -124,7 +144,7 @@ func (g *listenerGroup) action() (orphanAction, listenerSettings) {
 			}
 		}
 	}
-	if len(g.receivers) > 0 {
+	if anyReceivers {
 		return orphanNote, nil
 	}
 	return orphanDrop, nil
@@ -135,20 +155,21 @@ func (g *listenerGroup) action() (orphanAction, listenerSettings) {
 // calls of the app made with that config. An app made and listened in the same function
 // takes its own settings. The settings of an app listened elsewhere reach the Listen calls
 // no app of their file accounts for when nothing else could: one config and one receiver
-// among the program's files. Otherwise they are left as TODO notes, or dropped where no
+// among the files of a package. Otherwise they are left as TODO notes, or dropped where no
 // Listen exists, in tests or for settings that only change what is printed.
 func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	groups := map[bool]*listenerGroup{
-		false: {orphans: map[string]listenerSettings{}, receivers: map[string]bool{}},
-		true:  {orphans: map[string]listenerSettings{}, receivers: map[string]bool{}},
+	scopes := map[bool]*listenerScope{
+		false: {pkgs: map[string]*listenerGroup{}},
+		true:  {pkgs: map[string]*listenerGroup{}},
 	}
 	// The first walk only looks: what is done in a file depends on all of them.
-	if _, err := internal.ChangeFileContent(cwd, func(content string) string {
+	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
 		f := analyzeListenerFile(content)
 		if f == nil {
 			return content
 		}
-		g := groups[f.test]
+		sc := scopes[f.test]
+		g := sc.group(packageKey(filepath.Dir(rel), f.src.file.Name.Name))
 		for _, s := range f.sites {
 			if !s.bound {
 				g.orphans[s.settings.String()] = s.settings
@@ -157,6 +178,7 @@ func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Ve
 		for _, c := range f.calls {
 			if !c.bound {
 				g.receivers[c.recv] = true
+				sc.receivers = true
 			}
 		}
 		return content
@@ -164,12 +186,13 @@ func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Ve
 		return fmt.Errorf("failed to migrate listener related config fields: %w", err)
 	}
 
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
 		f := analyzeListenerFile(content)
 		if f == nil {
 			return content
 		}
-		return f.migrate(groups[f.test])
+		sc := scopes[f.test]
+		return f.migrate(sc.group(packageKey(filepath.Dir(rel), f.src.file.Name.Name)), sc.receivers)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate listener related config fields: %w", err)
@@ -182,8 +205,8 @@ func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Ve
 	return nil
 }
 
-func (f *listenerFile) migrate(g *listenerGroup) string {
-	action, orphanSettings := g.action()
+func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
+	action, orphanSettings := g.action(anyReceivers)
 	needFiber := false
 	for _, s := range f.sites {
 		var note func(old string, set listenerSetting) string

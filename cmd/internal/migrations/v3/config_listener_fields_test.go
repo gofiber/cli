@@ -612,3 +612,41 @@ func main() {
 		"\t\t// TODO: migrate Prefork: cfg.Prefork (EnablePrefork: cfg.Prefork in the fiber.ListenConfig of this app's Listen)\n")
 	assert.Contains(t, readFile(t, adminMain), "\t_ = newAdmin(settings{Prefork: true}).Listen(\":9000\")\n")
 }
+
+// The settings of an app listened in another file reach a Listen of the same package only: a
+// Listen of another package, which may be one of anything, gets nothing, and the settings are
+// left as a note.
+func Test_MigrateConfigListenerFields_OtherPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	app := filepath.Join(dir, "app", "app.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(app), 0o750))
+	require.NoError(t, os.WriteFile(app, []byte(`package app
+
+import "github.com/gofiber/fiber/v3"
+
+func New() *fiber.App {
+	return fiber.New(fiber.Config{Prefork: true})
+}
+`), 0o600))
+	worker := filepath.Join(dir, "worker", "worker.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(worker), 0o750))
+	workerContent := `package worker
+
+type Queue struct{}
+
+func (Queue) Listen(name string) error { return nil }
+
+func Run(w Queue) error {
+	return w.Listen("jobs")
+}
+`
+	require.NoError(t, os.WriteFile(worker, []byte(workerContent), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, workerContent, readFile(t, worker))
+	assert.Contains(t, readFile(t, app), "// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)")
+}
