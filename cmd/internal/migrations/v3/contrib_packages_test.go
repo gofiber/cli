@@ -21,7 +21,7 @@ func Test_MigrateContribPackages(t *testing.T) {
 		if module != "session" {
 			return "", fmt.Errorf("unexpected module %s", module)
 		}
-		return "v3.1.0", nil
+		return "v1.1.0", nil
 	})
 	t.Cleanup(restore)
 
@@ -53,7 +53,7 @@ require (
 	assert.NotContains(t, content, "github.com/gofiber/contrib/session")
 
 	mod := readFile(t, filepath.Join(dir, "go.mod"))
-	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/session v3.1.0")
+	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/session v1.1.0")
 	assert.NotContains(t, mod, "github.com/gofiber/contrib/session v1.2.3")
 
 	assert.Contains(t, buf.String(), "Migrating contrib packages")
@@ -65,7 +65,7 @@ func Test_MigrateContribPackages_Opafiber(t *testing.T) {
 	dir := t.TempDir()
 
 	restore := v3.SetContribV3VersionFetcher(func(module string) (string, error) {
-		versions := map[string]string{"opa": "v3.0.0", "newrelic": "v3.2.0"}
+		versions := map[string]string{"opa": "v1.0.0", "newrelic": "v1.2.0"}
 		if v, ok := versions[module]; ok {
 			return v, nil
 		}
@@ -104,8 +104,8 @@ require (
 	assert.NotContains(t, content, "opafiber/v2")
 
 	mod := readFile(t, filepath.Join(dir, "go.mod"))
-	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/opa v3.0.0")
-	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/newrelic v3.2.0")
+	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/opa v1.0.0")
+	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/newrelic v1.2.0")
 	assert.NotContains(t, mod, "opafiber")
 }
 
@@ -119,7 +119,7 @@ func Test_MigrateContribPackages_LegacyJWT(t *testing.T) {
 		if module != "jwt" {
 			return "", fmt.Errorf("unexpected module %s", module)
 		}
-		return "v3.0.0", nil
+		return "v1.0.0", nil
 	})
 	t.Cleanup(restore)
 
@@ -180,8 +180,9 @@ exclude (
 	// a replace of the old module points at a copy of the old module, which cannot stand in for the
 	// new one: it stays as it was, whatever its shape, and so does every other directive but the
 	// requirement
-	assert.Contains(t, mod, "replace github.com/gofiber/jwt/v3 v3.3.10 => ../jwt")
-	assert.Contains(t, mod, "replace (\n    github.com/gofiber/jwt/v3 => ../jwt\n    github.com/gofiber/jwt/v3 v3.3.9 => ../jwt\n)")
+	note := "// TODO: the migration requires github.com/gofiber/contrib/v3/jwt in place of github.com/gofiber/jwt/v3, which this replace does not apply to"
+	assert.Contains(t, mod, note+"\nreplace github.com/gofiber/jwt/v3 v3.3.10 => ../jwt")
+	assert.Contains(t, mod, "replace (\n    "+note+"\n    github.com/gofiber/jwt/v3 => ../jwt\n    "+note+"\n    github.com/gofiber/jwt/v3 v3.3.9 => ../jwt\n)")
 	assert.Contains(t, mod, "exclude (\n    github.com/gofiber/jwt/v3 v3.3.8\n)")
 	assert.NotContains(t, mod, "replace github.com/gofiber/contrib")
 	assert.Contains(t, buf.String(), "Migrating contrib packages")
@@ -197,17 +198,17 @@ func Test_MigrateContribPackages_LegacyJWTRequirementShapes(t *testing.T) {
 		{
 			name: "line of its own",
 			mod:  "require github.com/gofiber/jwt/v3 v3.3.10 // indirect\n",
-			want: "require github.com/gofiber/contrib/v3/jwt v3.0.0 // indirect\n",
+			want: "require github.com/gofiber/contrib/v3/jwt v1.0.0 // indirect\n",
 		},
 		{
 			name: "block",
 			mod:  "require (\n\tgithub.com/gofiber/fiber/v2 v2.0.0\n\tgithub.com/gofiber/jwt/v2 v2.1.0 // indirect\n)\n",
-			want: "require (\n\tgithub.com/gofiber/fiber/v2 v2.0.0\n\tgithub.com/gofiber/contrib/v3/jwt v3.0.0 // indirect\n)\n",
+			want: "require (\n\tgithub.com/gofiber/fiber/v2 v2.0.0\n\tgithub.com/gofiber/contrib/v3/jwt v1.0.0 // indirect\n)\n",
 		},
 		{
 			name: "windows line endings",
 			mod:  "require (\r\n\tgithub.com/gofiber/jwt/v3 v3.3.10\r\n)\r\n",
-			want: "require (\r\n\tgithub.com/gofiber/contrib/v3/jwt v3.0.0\r\n)\r\n",
+			want: "require (\r\n\tgithub.com/gofiber/contrib/v3/jwt v1.0.0\r\n)\r\n",
 		},
 	}
 
@@ -215,7 +216,7 @@ func Test_MigrateContribPackages_LegacyJWTRequirementShapes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 
-			restore := v3.SetContribV3VersionFetcher(func(string) (string, error) { return "v3.0.0", nil })
+			restore := v3.SetContribV3VersionFetcher(func(string) (string, error) { return "v1.0.0", nil })
 			t.Cleanup(restore)
 
 			goMod := filepath.Join(dir, "go.mod")
@@ -236,7 +237,7 @@ func Test_MigrateContribPackages_LegacyJWTIdempotent(t *testing.T) {
 		if module != "jwt" {
 			return "", fmt.Errorf("unexpected module %s", module)
 		}
-		return "v3.0.0", nil
+		return "v1.0.0", nil
 	})
 	t.Cleanup(restore)
 
@@ -267,7 +268,7 @@ func Test_MigrateContribPackages_Replace(t *testing.T) {
 		if module != "websocket" {
 			return "", fmt.Errorf("unexpected module %s", module)
 		}
-		return "v3.0.0", nil
+		return "v1.0.0", nil
 	})
 	t.Cleanup(restore)
 
@@ -295,8 +296,8 @@ replace github.com/gofiber/contrib/websocket => ../local`
 	assert.Contains(t, content, "github.com/gofiber/contrib/v3/websocket")
 
 	mod := readFile(t, filepath.Join(dir, "go.mod"))
-	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/websocket v3.0.0")
-	assert.Contains(t, mod, "replace github.com/gofiber/contrib/v3/websocket => ../local")
+	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/websocket v1.0.0")
+	assert.Contains(t, mod, "// TODO: the migration requires github.com/gofiber/contrib/v3/websocket in place of github.com/gofiber/contrib/websocket, which this replace does not apply to\nreplace github.com/gofiber/contrib/websocket => ../local")
 
 	assert.Contains(t, buf.String(), "Migrating contrib packages")
 }
@@ -405,8 +406,9 @@ replace %s => ../local`, tt.oldPath, tt.oldVersion, tt.oldPath)
 
 			mod := readFile(t, filepath.Join(dir, "go.mod"))
 			assert.Contains(t, mod, "github.com/gofiber/contrib/v3/"+tt.newModule+" "+tt.newVersion)
-			assert.Contains(t, mod, "replace github.com/gofiber/contrib/v3/"+tt.newModule+" => ../local")
-			assert.NotContains(t, mod, tt.oldPath)
+			assert.Contains(t, mod, "// TODO: the migration requires github.com/gofiber/contrib/v3/"+tt.newModule+" in place of "+tt.oldPath+
+				", which this replace does not apply to\nreplace "+tt.oldPath+" => ../local")
+			assert.NotContains(t, mod, "require "+tt.oldPath)
 
 			assert.Contains(t, buf.String(), "Migrating contrib packages")
 		})
@@ -450,8 +452,8 @@ replace github.com/gofiber/contrib/otelfiber/v2 => ../local`
 
 	mod := readFile(t, filepath.Join(dir, "go.mod"))
 	assert.Contains(t, mod, "github.com/gofiber/contrib/v3/otel v1.2.0")
-	assert.Contains(t, mod, "replace github.com/gofiber/contrib/v3/otel => ../local")
-	assert.NotContains(t, mod, "github.com/gofiber/contrib/otelfiber/v2")
+	assert.Contains(t, mod, "// TODO: the migration requires github.com/gofiber/contrib/v3/otel in place of github.com/gofiber/contrib/otelfiber/v2, which this replace does not apply to\nreplace github.com/gofiber/contrib/otelfiber/v2 => ../local")
+	assert.NotContains(t, mod, "require github.com/gofiber/contrib/otelfiber/v2")
 
 	assert.Contains(t, buf.String(), "Migrating contrib packages")
 }
@@ -460,7 +462,7 @@ func Test_MigrateContribPackages_Idempotent(t *testing.T) {
 	dir := t.TempDir()
 
 	restore := v3.SetContribV3VersionFetcher(func(module string) (string, error) {
-		return "v3.3.3", nil
+		return "v1.3.3", nil
 	})
 	t.Cleanup(restore)
 
@@ -753,4 +755,53 @@ func register(app *fiber.App) {
 	assert.Equal(t, 1, strings.Count(content, `"github.com/gofiber/fiber/v3/middleware/keyauth"`))
 	assert.Contains(t, content, `app.Use(keyauth.New(keyauth.Config{KeyLookup: "header:X-API-Key"}))`)
 	assert.Contains(t, content, "_ = keyauth.ErrMissingOrMalformedAPIKey")
+}
+
+// A replace stays as it was, in a block or on a line of its own: it points at a copy or a fork of
+// the module of v2, which cannot stand in for the one of v3. A note above it says which module
+// the project requires now. The requirement of the module moves by the parser, which leaves the
+// lines of a replace block alone, though they read like requirements.
+func Test_MigrateContribPackages_ReplaceStays(t *testing.T) {
+	dir := t.TempDir()
+
+	restore := v3.SetContribV3VersionFetcher(func(string) (string, error) { return "v1.3.4", nil })
+	t.Cleanup(restore)
+
+	writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/contrib/websocket"
+
+var _ = websocket.New
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(`module example
+
+go 1.22
+
+require github.com/gofiber/contrib/websocket v1.0.0
+
+replace (
+	github.com/gofiber/contrib/websocket v1.0.0 => ../local
+)
+`), 0o600))
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+
+	mod := readFile(t, filepath.Join(dir, "go.mod"))
+	assert.Equal(t, `module example
+
+go 1.22
+
+require github.com/gofiber/contrib/v3/websocket v1.3.4
+
+replace (
+	// TODO: the migration requires github.com/gofiber/contrib/v3/websocket in place of github.com/gofiber/contrib/websocket, which this replace does not apply to
+	github.com/gofiber/contrib/websocket v1.0.0 => ../local
+)
+`, mod)
+
+	// a second run leaves it as it is
+	require.NoError(t, v3.MigrateContribPackages(cmd, dir, nil, nil))
+	assert.Equal(t, mod, readFile(t, filepath.Join(dir, "go.mod")))
 }

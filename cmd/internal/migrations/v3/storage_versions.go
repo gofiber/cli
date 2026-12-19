@@ -227,7 +227,7 @@ func updateStorageRequirements(goMod string) string {
 	}
 
 	type move struct{ from, to, version string }
-	var moves []move
+	var moves, notes []move
 	for _, req := range file.Require {
 		rest, ok := strings.CutPrefix(req.Mod.Path, storagePrefix)
 		if !ok {
@@ -241,6 +241,7 @@ func updateStorageRequirements(goMod string) string {
 		target := rest
 		if minMajor, ok := storageMinimumVersions[name]; ok && major < storageMajor(minMajor) {
 			target = name + "/" + minMajor
+			notes = append(notes, move{from: req.Mod.Path, to: storagePrefix + target})
 			if required[storagePrefix+target] {
 				continue // the requirement of the old major goes with go mod tidy
 			}
@@ -257,6 +258,10 @@ func updateStorageRequirements(goMod string) string {
 	}
 	for _, m := range moves {
 		goMod = moveRequirement(goMod, m.from, m.to, m.version)
+	}
+	// the replaces of an old major stay, with a note: they do not apply to the new major
+	for _, m := range notes {
+		goMod = noteMovedReplaces(goMod, m.from, m.to)
 	}
 	return goMod
 }

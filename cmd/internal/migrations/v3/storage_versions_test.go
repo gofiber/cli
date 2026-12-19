@@ -325,3 +325,85 @@ require (
 	require.NoError(t, err)
 	assert.Equal(t, goMod, string(data))
 }
+
+// A replace of a storage module of an older major stays as it was, with a note: the imports
+// moved to the new major, which it does not apply to.
+func Test_MigrateStorageVersions_ReplaceOfOldMajor(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(`package main
+
+import "github.com/gofiber/storage/redis"
+
+var _ = redis.New
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(`module example
+
+go 1.25
+
+require github.com/gofiber/storage/redis v1.3.4
+
+replace github.com/gofiber/storage/redis => ../redis
+`), 0o600))
+
+	require.NoError(t, MigrateStorageVersions(&cobra.Command{}, dir, nil, nil))
+
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, `module example
+
+go 1.25
+
+require github.com/gofiber/storage/redis/v3 v3.4.1
+
+// TODO: the migration requires github.com/gofiber/storage/redis/v3 in place of github.com/gofiber/storage/redis, which this replace does not apply to
+replace github.com/gofiber/storage/redis => ../redis
+`, string(data))
+}
+
+func Test_MigrateStorageVersions_ReplaceOfOldMajorBesideNew(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(`package main
+
+import "github.com/gofiber/storage/redis"
+
+var _ = redis.New
+`), 0o600))
+	goMod := `module example
+
+go 1.25
+
+require (
+	github.com/gofiber/storage/redis v1.3.4
+	github.com/gofiber/storage/redis/v3 v3.4.1
+)
+
+replace (
+	github.com/gofiber/storage/redis => ../redis
+)
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600))
+
+	require.NoError(t, MigrateStorageVersions(&cobra.Command{}, dir, nil, nil))
+	require.NoError(t, MigrateStorageVersions(&cobra.Command{}, dir, nil, nil))
+
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+	require.NoError(t, err)
+	assert.Equal(t, `module example
+
+go 1.25
+
+require (
+	github.com/gofiber/storage/redis v1.3.4
+	github.com/gofiber/storage/redis/v3 v3.4.1
+)
+
+replace (
+	// TODO: the migration requires github.com/gofiber/storage/redis/v3 in place of github.com/gofiber/storage/redis, which this replace does not apply to
+	github.com/gofiber/storage/redis => ../redis
+)
+`, string(data))
+}

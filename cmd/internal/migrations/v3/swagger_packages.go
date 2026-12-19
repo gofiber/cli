@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -20,13 +19,12 @@ import (
 )
 
 const (
-	contribSwaggerOld   = "github.com/gofiber/contrib/swagger"
-	contribSwaggerNew   = "github.com/gofiber/contrib/v3/swaggerui"
-	fiberSwaggerOld     = "github.com/gofiber/swagger"
-	fiberSwaggerNew     = "github.com/gofiber/contrib/v3/swaggo"
-	goModVersionPattern = `v[a-zA-Z0-9.+-]+`
-	vendorDirName       = "vendor"
-	goModFileName       = "go.mod"
+	contribSwaggerOld = "github.com/gofiber/contrib/swagger"
+	contribSwaggerNew = "github.com/gofiber/contrib/v3/swaggerui"
+	fiberSwaggerOld   = "github.com/gofiber/swagger"
+	fiberSwaggerNew   = "github.com/gofiber/contrib/v3/swaggo"
+	vendorDirName     = "vendor"
+	goModFileName     = "go.mod"
 )
 
 func MigrateSwaggerPackages(cmd *cobra.Command, cwd string, _, target *semver.Version) error {
@@ -102,12 +100,15 @@ func migrateSwaggerModules(cwd string, target *semver.Version) (bool, error) {
 			}
 		}
 
+		// the replaces of a moved module stay, with a note
 		updated := content
 		if needsSwaggerUI {
-			updated = updateGoModModule(updated, contribSwaggerOld, contribSwaggerNew, swaggerUIVersion)
+			updated = requireMovedModule(updated, contribSwaggerOld, contribSwaggerNew, swaggerUIVersion)
+			updated = noteMovedReplaces(updated, contribSwaggerOld, contribSwaggerNew)
 		}
 		if needsSwaggo {
-			updated = updateGoModModule(updated, fiberSwaggerOld, fiberSwaggerNew, swaggoVersion)
+			updated = requireMovedModule(updated, fiberSwaggerOld, fiberSwaggerNew, swaggoVersion)
+			updated = noteMovedReplaces(updated, fiberSwaggerOld, fiberSwaggerNew)
 		}
 
 		if updated == content {
@@ -176,24 +177,4 @@ func rewriteSwaggerImports(content string) (string, bool) {
 	}
 
 	return buf.String(), true
-}
-
-func updateGoModModule(content, oldPath, newPath, version string) string {
-	if version == "" {
-		return content
-	}
-
-	reRequireOld := regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*(?:require\s+)?)%s\s+%s`, regexp.QuoteMeta(oldPath), goModVersionPattern))
-	content = reRequireOld.ReplaceAllString(content, fmt.Sprintf(`${1}%s %s`, newPath, version))
-
-	reRequireNew := regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*(?:require\s+)?)%s\s+%s`, regexp.QuoteMeta(newPath), goModVersionPattern))
-	content = reRequireNew.ReplaceAllString(content, fmt.Sprintf(`${1}%s %s`, newPath, version))
-
-	reReplaceOld := regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*replace\s+)%s(\s+%s)?(\s+=>\s+)`, regexp.QuoteMeta(oldPath), goModVersionPattern))
-	content = reReplaceOld.ReplaceAllString(content, fmt.Sprintf(`${1}%s${2}${3}`, newPath))
-
-	reReplaceNew := regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*replace\s+)%s(\s+%s)?(\s+=>\s+)`, regexp.QuoteMeta(newPath), goModVersionPattern))
-	content = reReplaceNew.ReplaceAllString(content, fmt.Sprintf(`${1}%s${2}${3}`, newPath))
-
-	return content
 }

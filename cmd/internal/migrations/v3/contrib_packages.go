@@ -6,19 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/modfile"
 
 	"github.com/gofiber/cli/cmd/internal"
 )
 
-var (
-	contribImportRe = regexp.MustCompile(`(["\x60])github\.com/gofiber/contrib/([^"\x60\s]+)`)
-	contribModRe    = regexp.MustCompile(`github\.com/gofiber/contrib/[^\s]+`)
-)
+var contribImportRe = regexp.MustCompile(`(["\x60])github\.com/gofiber/contrib/([^"\x60\s]+)`)
 
 const (
 	contribPrefix   = "github.com/gofiber/contrib/"
@@ -74,28 +73,26 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, target *semver.Ve
 			return fmt.Errorf("read %s: %w", path, err)
 		}
 		content := string(b)
-		matches := contribModRe.FindAllString(content, -1)
+		contribMods := contribRequirements(content)
 		legacyJWT := legacyJWTModules(content)
 		legacyMods := legacyModuleRequirements(content)
-		if len(matches) == 0 && len(legacyJWT) == 0 && len(legacyMods) == 0 {
+		if len(contribMods) == 0 && len(legacyJWT) == 0 && len(legacyMods) == 0 {
 			return nil
 		}
 
 		updated := content
 
-		for _, match := range matches {
-			rest := strings.TrimPrefix(match, contribPrefix)
-			if rest == match || hasVersionPrefix(rest) {
-				continue
-			}
-			rest = internal.NormalizeContribModule(rest)
+		// the replaces of a moved module stay, with a note
+		for _, old := range contribMods {
+			module := internal.NormalizeContribModule(strings.TrimPrefix(old, contribPrefix))
 
-			version, err := contribV3Version(rest, target)
+			version, err := contribV3Version(module, target)
 			if err != nil {
-				return fmt.Errorf("fetch contrib %s version: %w", rest, err)
+				return fmt.Errorf("fetch contrib %s version: %w", module, err)
 			}
 
-			updated = updateGoModModule(updated, match, contribV3Prefix+rest, version)
+			updated = requireMovedModule(updated, old, contribV3Prefix+module, version)
+			updated = noteMovedReplaces(updated, old, contribV3Prefix+module)
 		}
 
 		// the standalone jwt module of the v2 era moved to contrib
@@ -105,7 +102,8 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, target *semver.Ve
 				return fmt.Errorf("fetch contrib jwt version: %w", err)
 			}
 
-			updated = moveRequirement(updated, legacy, contribV3Prefix+contribJWT, version)
+			updated = requireMovedModule(updated, legacy, contribV3Prefix+contribJWT, version)
+			updated = noteMovedReplaces(updated, legacy, contribV3Prefix+contribJWT)
 		}
 
 		// the standalone websocket module of the v2 era moved to contrib
@@ -115,7 +113,8 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, target *semver.Ve
 				return fmt.Errorf("fetch contrib %s version: %w", legacy.contrib, err)
 			}
 
-			updated = moveRequirement(updated, legacy.path, legacy.target, version)
+			updated = requireMovedModule(updated, legacy.path, legacy.target, version)
+			updated = noteMovedReplaces(updated, legacy.path, legacy.target)
 		}
 
 		if updated == content {
@@ -187,4 +186,20 @@ func hasVersionPrefix(rest string) bool {
 		return true
 	}
 	return rest[i] == '/'
+}
+
+// contribRequirements returns the modules of contrib of the v2 era that a go.mod requires.
+func contribRequirements(goMod string) []string {
+	file, err := modfile.ParseLax("go.mod", []byte(goMod), nil)
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, req := range file.Require {
+		rest, ok := strings.CutPrefix(req.Mod.Path, contribPrefix)
+		if ok && rest != "" && !hasVersionPrefix(rest) && !slices.Contains(paths, req.Mod.Path) {
+			paths = append(paths, req.Mod.Path)
+		}
+	}
+	return paths
 }

@@ -58,8 +58,8 @@ replace github.com/gofiber/template/django/v3 => ../django`
 	assert.Contains(t, mod, "github.com/gofiber/template/html/v3 v3.0.0")
 	assert.Contains(t, mod, "github.com/gofiber/template/django/v4 v4.0.0")
 	assert.Contains(t, mod, "github.com/gofiber/template/amber/v3 v3.0.0")
-	assert.Contains(t, mod, "replace github.com/gofiber/template/html/v3 => ../html")
-	assert.Contains(t, mod, "replace github.com/gofiber/template/django/v4 => ../django")
+	assert.Contains(t, mod, "// TODO: the migration requires github.com/gofiber/template/html/v3 in place of github.com/gofiber/template/html/v2, which this replace does not apply to\nreplace github.com/gofiber/template/html/v2 => ../html")
+	assert.Contains(t, mod, "// TODO: the migration requires github.com/gofiber/template/django/v4 in place of github.com/gofiber/template/django/v3, which this replace does not apply to\nreplace github.com/gofiber/template/django/v3 => ../django")
 
 	assert.Contains(t, buf.String(), "Migrated template package versions")
 }
@@ -85,8 +85,8 @@ replace github.com/gofiber/template/html/v2 v2.0.0 => ../html`
 	require.NoError(t, v3.MigrateTemplateVersions(cmd, dir, nil, nil))
 
 	mod := readFile(t, filepath.Join(dir, "go.mod"))
-	assert.Contains(t, mod, "replace github.com/gofiber/template/html/v3 v3.0.0 => ../html")
-	assert.NotContains(t, mod, "replace github.com/gofiber/template/html/v3 v2.0.0 => ../html")
+	assert.Contains(t, mod, "require github.com/gofiber/template/html/v3 v3.0.0")
+	assert.Contains(t, mod, "// TODO: the migration requires github.com/gofiber/template/html/v3 in place of github.com/gofiber/template/html/v2, which this replace does not apply to\nreplace github.com/gofiber/template/html/v2 v2.0.0 => ../html")
 }
 
 func Test_MigrateTemplateVersions_Idempotent(t *testing.T) {

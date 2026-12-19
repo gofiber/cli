@@ -6,10 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/modfile"
 	modsemver "golang.org/x/mod/semver"
 
 	"github.com/gofiber/cli/cmd/internal"
@@ -20,11 +20,6 @@ var reTemplateImport = regexp.MustCompile(`"github\.com/gofiber/template/([a-zA-
 type templateTarget struct {
 	modulePath string
 	version    string
-}
-
-type templateGoModPatterns struct {
-	require *regexp.Regexp
-	replace *regexp.Regexp
 }
 
 // templateTargets maps template packages to their minimum module path and version
@@ -81,7 +76,6 @@ func MigrateTemplateVersions(cmd *cobra.Command, cwd string, _, _ *semver.Versio
 
 func migrateTemplateModules(cwd string) (bool, error) {
 	modChanged := false
-	patterns := compileTemplateGoModPatterns()
 
 	walkErr := filepath.WalkDir(cwd, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -109,9 +103,7 @@ func migrateTemplateModules(cwd string) (bool, error) {
 		content := string(b)
 		updated := content
 
-		for pkg, target := range templateTargets {
-			updated = updateTemplateGoModModule(updated, target.modulePath, target.version, patterns[pkg])
-		}
+		updated = updateTemplateRequirements(updated)
 
 		if updated == content {
 			return nil
@@ -130,41 +122,34 @@ func migrateTemplateModules(cwd string) (bool, error) {
 	return modChanged, nil
 }
 
-func compileTemplateGoModPatterns() map[string]templateGoModPatterns {
-	patterns := make(map[string]templateGoModPatterns, len(templateTargets))
-	for pkg := range templateTargets {
-		rePath := fmt.Sprintf(`github\.com/gofiber/template/%s(?:/v\d+)?`, regexp.QuoteMeta(pkg))
-		patterns[pkg] = templateGoModPatterns{
-			require: regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*(?:require\s+)?)(%s)\s+(%s)`, rePath, goModVersionPattern)),
-			replace: regexp.MustCompile(fmt.Sprintf(`(?m)^(\s*replace\s+)%s(\s+%s)?(\s+=>\s+)`, rePath, goModVersionPattern)),
-		}
+// reTemplateModule matches the path of a template module at any major version.
+var reTemplateModule = regexp.MustCompile(`^github\.com/gofiber/template/([a-zA-Z0-9_-]+)(?:/v\d+)?$`)
+
+// updateTemplateRequirements moves the requirement of each template module of templateTargets
+// to the minimum module and release that v3 needs; a release of that module newer than the
+// minimum stays. The replaces of a moved module stay, with a note.
+func updateTemplateRequirements(goMod string) string {
+	file, err := modfile.ParseLax("go.mod", []byte(goMod), nil)
+	if err != nil {
+		return goMod
 	}
-	return patterns
-}
-
-func updateTemplateGoModModule(content, newPath, version string, patterns templateGoModPatterns) string {
-	content = patterns.require.ReplaceAllStringFunc(content, func(s string) string {
-		sub := patterns.require.FindStringSubmatch(s)
-		if len(sub) != 4 {
-			return s
+	for _, req := range file.Require {
+		m := reTemplateModule.FindStringSubmatch(req.Mod.Path)
+		if m == nil {
+			continue
 		}
-		// a release of the new major that is newer than the minimum stays
-		if sub[2] == newPath && modsemver.Compare(sub[3], version) >= 0 {
-			return s
+		target, ok := templateTargets[m[1]]
+		if !ok {
+			continue
 		}
-		return sub[1] + newPath + " " + version
-	})
-	content = patterns.replace.ReplaceAllStringFunc(content, func(s string) string {
-		sub := patterns.replace.FindStringSubmatch(s)
-		if len(sub) != 4 {
-			return s
+		if req.Mod.Path == target.modulePath {
+			if modsemver.Compare(req.Mod.Version, target.version) < 0 {
+				goMod = moveRequirement(goMod, req.Mod.Path, target.modulePath, target.version)
+			}
+			continue
 		}
-
-		if strings.TrimSpace(sub[2]) == "" {
-			return fmt.Sprintf("%s%s%s", sub[1], newPath, sub[3])
-		}
-		return fmt.Sprintf("%s%s %s%s", sub[1], newPath, version, sub[3])
-	})
-
-	return content
+		goMod = requireMovedModule(goMod, req.Mod.Path, target.modulePath, target.version)
+		goMod = noteMovedReplaces(goMod, req.Mod.Path, target.modulePath)
+	}
+	return goMod
 }

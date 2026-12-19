@@ -55,6 +55,11 @@ first release that implements the `fiber.Storage` of v3 and that `go mod tidy` c
 resolve; a newer release, or a newer major, that the project requires already stays.
 `--third-party` refreshes them to their latest releases afterwards.
 
+A `replace` of a module that moves to a new path stays in `go.mod` as it was, with a
+`// TODO:` note above it that names the new path: it points at a copy or a fork of the
+module for v2, which does not stand in for the module for v3. Port the copy to v3 and
+replace the new path, or drop the `replace`.
+
 ## Examples
 
 Upgrade to the latest Fiber version:
