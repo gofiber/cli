@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -452,6 +453,47 @@ func Test_latestStorageVersion_NoReleaseResolves(t *testing.T) {
 		"Skipping github.com/gofiber/storage/valkey v0.2.0: it requires github.com/gofiber/storage/testhelpers/redis v0.0.0-00010101000000-000000000000, which the Go module proxy does not have",
 		"No release of github.com/gofiber/storage/valkey resolves: it stays as the project requires it",
 	}, skipped)
+}
+
+// A release the proxy gives no answer for, after a few tries, is one the refresh cannot vouch
+// for: the module stays as the project requires it. A failure that passes is tried again.
+func Test_latestStorageVersion_ProxyFailures(t *testing.T) {
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+	clearHTTPCache()
+	t.Cleanup(clearHTTPCache)
+
+	const proxy = "https://proxy.golang.org/github.com/gofiber/storage/"
+	httpmock.RegisterResponder(http.MethodGet, proxy+"mysql/v2/@v/list", httpmock.NewStringResponder(200, "v2.2.0\nv2.4.7\n"))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"mysql/v2/@v/v2.4.7.mod", httpmock.NewStringResponder(503, "unavailable"))
+
+	version, lines := latestStorageVersion("mysql", "v2")
+	assert.Empty(t, version)
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0], "Could not check github.com/gofiber/storage/mysql/v2 v2.4.7: ")
+	assert.Contains(t, lines[0], "it stays as the project requires it")
+	assert.Equal(t, 3, httpmock.GetCallCountInfo()["GET "+proxy+"mysql/v2/@v/v2.4.7.mod"])
+
+	// a failure that passes
+	calls := 0
+	httpmock.RegisterResponder(http.MethodGet, proxy+"redis/v3/@v/list", httpmock.NewStringResponder(200, "v3.6.6\n"))
+	httpmock.RegisterResponder(http.MethodGet, proxy+"redis/v3/@v/v3.6.6.mod", func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return httpmock.NewStringResponse(502, "bad gateway"), nil
+		}
+		return httpmock.NewStringResponse(200, "module github.com/gofiber/storage/redis/v3\n"), nil
+	})
+	version, lines = latestStorageVersion("redis", "v3")
+	assert.Equal(t, "v3.6.6", version)
+	assert.Empty(t, lines)
+
+	// a list the proxy gives no answer for
+	httpmock.RegisterResponder(http.MethodGet, proxy+"valkey/@v/list", httpmock.NewErrorResponder(errors.New("connection reset")))
+	version, lines = latestStorageVersion("valkey", "")
+	assert.Empty(t, version)
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0], "Could not list the releases of github.com/gofiber/storage/valkey: ")
 }
 
 // The refresh moves the requirements only: a line of a replace or an exclude block reads the

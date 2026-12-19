@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -400,13 +401,18 @@ const maxStorageReleases = 50
 // latestStorageVersion returns the newest release of a module of gofiber/storage, at the major
 // the project uses, that go mod tidy can resolve, and lines that tell of the newer releases it
 // skipped. Releases of gofiber/storage require modules of the repository, such as its
-// testhelpers, at versions that were never published: go mod tidy cannot resolve them.
+// testhelpers, at versions that were never published: go mod tidy cannot resolve them. A
+// release the Go module proxy gives no answer for is one it cannot vouch for: it returns no
+// release then, and the module stays as the project requires it.
 func latestStorageVersion(module, major string) (string, []string) {
 	path := "github.com/gofiber/storage/" + module
 	if major != "" {
 		path += "/" + major
 	}
-	releases := moduleReleases(path)
+	releases, err := moduleReleases(path)
+	if err != nil {
+		return "", []string{fmt.Sprintf("Could not list the releases of %s: %v; it stays as the project requires it", path, err)}
+	}
 	if len(releases) == 0 {
 		return latestThirdPartyVersion("storage", module, major), nil
 	}
@@ -414,51 +420,57 @@ func latestStorageVersion(module, major string) (string, []string) {
 	published := map[string]bool{}
 	skippedFor := map[string][]string{}
 	var missing []string
-	version := ""
+	skippedLines := func() []string {
+		lines := make([]string, 0, len(missing)+1)
+		for _, req := range missing {
+			vs := skippedFor[req] // from the newest to the oldest
+			if len(vs) == 1 {
+				lines = append(lines, fmt.Sprintf("Skipping %s %s: it requires %s, which the Go module proxy does not have", path, vs[0], req))
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("Skipping %d releases of %s, %s to %s: they require %s, which the Go module proxy does not have",
+				len(vs), path, vs[len(vs)-1], vs[0], req))
+		}
+		return lines
+	}
 	for i, v := range releases {
 		if i == maxStorageReleases {
 			break
 		}
-		req := unpublishedStorageRequirement(path, v, published)
+		req, err := unpublishedStorageRequirement(path, v, published)
+		if err != nil {
+			return "", append(skippedLines(), fmt.Sprintf("Could not check %s %s: %v; it stays as the project requires it", path, v, err))
+		}
 		if req == "" {
-			version = v
-			break
+			return v, skippedLines()
 		}
 		if _, ok := skippedFor[req]; !ok {
 			missing = append(missing, req)
 		}
 		skippedFor[req] = append(skippedFor[req], v)
 	}
-
-	lines := make([]string, 0, len(missing)+1)
-	for _, req := range missing {
-		vs := skippedFor[req] // from the newest to the oldest
-		if len(vs) == 1 {
-			lines = append(lines, fmt.Sprintf("Skipping %s %s: it requires %s, which the Go module proxy does not have", path, vs[0], req))
-			continue
-		}
-		lines = append(lines, fmt.Sprintf("Skipping %d releases of %s, %s to %s: they require %s, which the Go module proxy does not have",
-			len(vs), path, vs[len(vs)-1], vs[0], req))
-	}
-	if version == "" && len(lines) > 0 {
+	lines := skippedLines()
+	if len(lines) > 0 {
 		lines = append(lines, fmt.Sprintf("No release of %s resolves: it stays as the project requires it", path))
 	}
-	return version, lines
+	return "", lines
 }
 
 // unpublishedStorageRequirement returns the first requirement of release version of the module
 // at path, among the modules of gofiber/storage, that the Go module proxy does not have, as
-// "path version", or "" if there is none. published remembers what the proxy answered. A
-// release whose go.mod cannot be read, or a requirement the proxy gives no clear answer for,
-// counts as one that resolves.
-func unpublishedStorageRequirement(path, version string, published map[string]bool) string {
+// "path version", or "" if there is none. published remembers what the proxy answered. It
+// reports an error when the proxy gives no answer it can go by.
+func unpublishedStorageRequirement(path, version string, published map[string]bool) (string, error) {
 	b, status, err := proxyGET(path, version, ".mod")
-	if err != nil || status != http.StatusOK {
-		return ""
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("the go.mod of the release: %s", http.StatusText(status))
 	}
 	file, err := modfile.ParseLax("go.mod", b, nil)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("parse the go.mod of the release: %w", err)
 	}
 	for _, req := range file.Require {
 		if req.Mod.Path != "github.com/gofiber/storage" && !strings.HasPrefix(req.Mod.Path, "github.com/gofiber/storage/") {
@@ -468,22 +480,37 @@ func unpublishedStorageRequirement(path, version string, published map[string]bo
 		ok, known := published[key]
 		if !known {
 			_, status, err := proxyGET(req.Mod.Path, req.Mod.Version, ".info")
-			ok = err != nil || (status != http.StatusNotFound && status != http.StatusGone)
+			switch {
+			case err != nil:
+				return "", err
+			case status == http.StatusOK:
+				ok = true
+			case status == http.StatusNotFound || status == http.StatusGone:
+				ok = false
+			default:
+				return "", fmt.Errorf("%s: %s", key, http.StatusText(status))
+			}
 			published[key] = ok
 		}
 		if !ok {
-			return key
+			return key, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // moduleReleases returns the releases of the module at path that the Go module proxy lists,
 // from the newest to the oldest, without pre-releases.
-func moduleReleases(path string) []string {
+func moduleReleases(path string) ([]string, error) {
 	b, status, err := proxyGET(path, "", "list")
-	if err != nil || status != http.StatusOK {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound || status == http.StatusGone {
+		return nil, nil
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("the list of releases: %s", http.StatusText(status))
 	}
 	var releases []string
 	for v := range strings.FieldsSeq(string(b)) {
@@ -492,7 +519,7 @@ func moduleReleases(path string) []string {
 		}
 	}
 	slices.SortFunc(releases, func(a, b string) int { return semver.Compare(b, a) })
-	return releases
+	return releases, nil
 }
 
 // proxyGET asks the Go module proxy for the file of the module at path: the list of its
@@ -512,10 +539,33 @@ func proxyGET(path, version, file string) ([]byte, int, error) {
 		}
 		url += v + file
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return cachedGET(ctx, url, nil)
+	// a failure that may pass is tried again
+	var lastErr error
+	for attempt := range proxyAttempts {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * proxyRetryDelay)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		body, status, err := cachedGET(ctx, url, nil)
+		cancel()
+		switch {
+		case err != nil:
+			lastErr = err
+		case status == http.StatusTooManyRequests || status >= http.StatusInternalServerError:
+			lastErr = errors.New(http.StatusText(status))
+		default:
+			return body, status, nil
+		}
+	}
+	return nil, 0, fmt.Errorf("ask the Go module proxy for %s: %w", url, lastErr)
 }
+
+// proxyAttempts is how many times proxyGET asks, and proxyRetryDelay how long it waits before
+// it asks again, longer each time.
+const (
+	proxyAttempts   = 3
+	proxyRetryDelay = 200 * time.Millisecond
+)
 
 func findThirdPartyModules(cwd, repo string) (map[string]string, error) {
 	modules := make(map[string]string)
