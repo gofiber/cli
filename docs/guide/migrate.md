@@ -32,6 +32,18 @@ When a rewrite would leave a Go file that does not parse, `fiber migrate` keeps 
 file as it was, goes on with the other files, and lists the skipped files at the end
 of the run. Migrate them by hand.
 
+## Notes left in the code
+
+Where the code relies on a default that v3 changed, or a use cannot be migrated
+safely, `fiber migrate` writes the v3 form where it can and puts a `// TODO:`
+comment above the code: a redirect that answers 303 See Other where v2 answered
+302 Found, or a session that ends after 30 minutes without a request where v2 kept it
+for 24 hours. Find them with:
+
+```bash
+git diff -U0 | grep '^+.*// TODO'
+```
+
 ## Examples
 
 Upgrade to the latest Fiber version:
