@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -41,7 +40,7 @@ func MigrateSessionRelease(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
 		// Quick check: does the file import the session package, or use a store that
 		// another file of its package declares?
-		packageStores := stores[filepath.Dir(rel)]
+		packageStores := stores[filePackageKey(rel, content)]
 		if !strings.Contains(content, "middleware/session") && len(packageStores) == 0 {
 			return content
 		}

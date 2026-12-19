@@ -3,6 +3,7 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"path/filepath"
 	"regexp"
@@ -29,7 +30,7 @@ func MigrateSessionStore(cmd *cobra.Command, cwd string, _, _ *semver.Version) e
 			reStore := regexp.MustCompile(`(?m)(:=|=)([\t ]*)` + regexp.QuoteMeta(name) + `\.New\(`)
 			content = reStore.ReplaceAllString(content, `${1}${2}`+name+`.NewStore(`)
 		}
-		return migrateSessionCalls(content, stores[filepath.Dir(rel)])
+		return migrateSessionCalls(content, stores[filePackageKey(rel, content)])
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate session store: %w", err)
@@ -222,22 +223,24 @@ func isPackageStore(e ast.Expr, stores map[string]bool) bool {
 	return ok && id.Obj == nil && stores[id.Name]
 }
 
-// packageSessionStores returns, for each directory under cwd, the names of the variables
-// that its files declare at the level of the package as stores of the session middleware:
-// made by New, as v2 made them, or by NewStore, or declared as a *session.Store.
+// packageSessionStores returns, for each package under cwd, by filePackageKey, the names
+// of the variables that its files declare at the level of the package as stores of the
+// session middleware: made by New, as v2 made them, or by NewStore, or declared as a
+// *session.Store. An external test package in the directory of the package it tests is a
+// package of its own. The files that the filters of the migration leave out count too.
 func packageSessionStores(cwd string) (map[string]map[string]bool, error) {
 	stores := map[string]map[string]bool{}
-	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+	if err := internal.ReadGoFiles(cwd, func(rel, content string) {
 		if !strings.Contains(content, "middleware/session") {
-			return content
+			return
 		}
 		src, ok := parseForEdits(content)
 		if !ok {
-			return content
+			return
 		}
 		session := src.importName(sessionPath)
 		if session == "" {
-			return content
+			return
 		}
 		isStoreType := func(t ast.Expr) bool {
 			if star, ok := t.(*ast.StarExpr); ok {
@@ -249,7 +252,7 @@ func packageSessionStores(cwd string) (map[string]map[string]bool, error) {
 			call, ok := v.(*ast.CallExpr)
 			return ok && (isPkgSelector(call.Fun, session, "NewStore") || isPkgSelector(call.Fun, session, funcNew))
 		}
-		dir := filepath.Dir(rel)
+		pkg := packageKey(filepath.Dir(rel), src.file.Name.Name)
 		for _, decl := range src.file.Decls {
 			gen, ok := decl.(*ast.GenDecl)
 			if !ok || gen.Tok != token.VAR {
@@ -262,17 +265,26 @@ func packageSessionStores(cwd string) (map[string]map[string]bool, error) {
 				}
 				for i, name := range vs.Names {
 					if (vs.Type != nil && isStoreType(vs.Type)) || (i < len(vs.Values) && isNewStore(vs.Values[i])) {
-						if stores[dir] == nil {
-							stores[dir] = map[string]bool{}
+						if stores[pkg] == nil {
+							stores[pkg] = map[string]bool{}
 						}
-						stores[dir][name.Name] = true
+						stores[pkg][name.Name] = true
 					}
 				}
 			}
 		}
-		return content
 	}); err != nil {
 		return nil, fmt.Errorf("find the stores of the session middleware: %w", err)
 	}
 	return stores, nil
+}
+
+// filePackageKey returns the packageKey of the file rel, of content: its directory and the
+// name of its package, "" for a file whose package clause does not parse.
+func filePackageKey(rel, content string) string {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.PackageClauseOnly)
+	if err != nil {
+		return ""
+	}
+	return packageKey(filepath.Dir(rel), file.Name.Name)
 }

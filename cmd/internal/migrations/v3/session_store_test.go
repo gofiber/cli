@@ -184,3 +184,55 @@ func resetAll() error {
 	assert.Contains(t, content, "\treturn store.Reset(context.Background())\n")
 	assert.Contains(t, content, "\tdefer sess.Release() // Important: Manual cleanup required\n")
 }
+
+// The stores of an external test package, in the directory of the package it tests, are
+// not the package's: a store of the package's own type keeps its calls as they are.
+func Test_MigrateSessionStore_StoreOfTestPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"app_test.go": `package app_test
+
+import "github.com/gofiber/fiber/v3/middleware/session"
+
+var store = session.New()
+`,
+		"stores.go": `package app
+
+import "github.com/gofiber/fiber/v3"
+
+type memStore struct{}
+
+func (memStore) Get(fiber.Ctx) (string, error) { return "", nil }
+func (memStore) Delete(string) error           { return nil }
+func (memStore) Reset() error                  { return nil }
+
+var store = memStore{}
+`,
+		"handlers.go": `package app
+
+import "github.com/gofiber/fiber/v3"
+
+func logout(c fiber.Ctx) error {
+	sess, err := store.Get(c)
+	if err != nil {
+		return err
+	}
+	_ = sess
+	if err := store.Reset(); err != nil {
+		return err
+	}
+	return store.Delete(c.Query("id"))
+}
+`,
+	})
+	want := readFile(t, filepath.Join(dir, "handlers.go"))
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateSessionStore(cmd, dir, nil, nil))
+	require.NoError(t, v3.MigrateSessionRelease(cmd, dir, nil, nil))
+
+	assert.Equal(t, want, readFile(t, filepath.Join(dir, "handlers.go")))
+}
