@@ -44,6 +44,14 @@ for 24 hours. Find them with:
 git diff -U0 | grep '^+.*// TODO'
 ```
 
+## Loggers of your own
+
+A logger made for the `AllLogger` of v2 gets the `WithContext(ctx any)` of v3, which
+takes the context back where the method uses it, and a method `Logger() any` that
+returns the logger. A logger whose type has a field `Logger`, such as one that embeds
+the `*log.Logger` of the standard library, gets an adapter type of its name with `V3`
+behind it, which has the method and stands for the logger where it is an `AllLogger`.
+
 ## Examples
 
 Upgrade to the latest Fiber version:
