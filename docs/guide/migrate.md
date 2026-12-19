@@ -45,6 +45,26 @@ with:
 git diff -U0 | grep '^+.*// TODO'
 ```
 
+## The HTTP client
+
+An agent of v2, made with `fiber.Get` and the functions of the other methods, with
+`fiber.AcquireAgent`, or by a `fiber.Client`, becomes a request of the client package of
+v3, and each call of `Bytes`, `String` or `Struct` becomes a function that sends it and
+returns the three values of v2. Its options become the setters of v3 that do the same: a
+stream given with `BodyStream` is sent as a stream, a `RetryIf` condition goes to the
+fasthttp client of v3, and `Debug` writes what v2 wrote. Where v3 sends something else,
+such as an `Accept` header with a JSON body, a `// TODO:` note says so.
+
+Two differences have no note, as nothing in the code shows them:
+
+- The fasthttp of v2 retried a POST, PUT, PATCH or DELETE when the server closed the
+  connection before answering, even when `RetryIf`, or the default that retries only
+  idempotent requests, said not to. The fasthttp of v3 retries such a request only when a
+  `RetryIf` condition says so, and otherwise returns the error, so that a request the
+  server may have handled is not sent twice.
+- `SendFile` of v2 read the file when it was called. v3 reads it when the request is sent,
+  so a file changed in between is sent as it is then.
+
 ## Loggers of your own
 
 A logger made for the `AllLogger` of v2 gets the `WithContext(ctx any)` of v3, which
