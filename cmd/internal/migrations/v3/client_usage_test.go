@@ -205,6 +205,7 @@ func create(base, token string, payload []byte) (int, error) {
 }
 
 func remove(base string) (string, error) {
+	// TODO: v3 sends no Content-Type with a request that has no body; v2 sent application/octet-stream
 	a := client.New().R()
 	req := a
 	req.SetMethod(fiber.MethodDelete)
@@ -435,6 +436,69 @@ func response() {
 `)
 	assert.Contains(t, content, "\t\"github.com/valyala/fasthttp\"\n")
 	assert.Equal(t, 1, strings.Count(content, "TODO"))
+}
+
+// Defaults of the client that v3 changed get a note: v2 sent a Content-Type of
+// application/octet-stream with a request without a body, but a GET or a HEAD, and sent a
+// query string as it was given, where v3 encodes it again.
+func Test_MigrateClientUsage_ChangedDefaults(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func remove(url string) []error {
+	a := fiber.Delete(url)
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func ping(url string) (int, string, []error) {
+	return fiber.Post(url).String()
+}
+
+func get(url string) (int, string, []error) {
+	return fiber.Get(url).String()
+}
+
+func search(url string) []error {
+	a := fiber.Get(url)
+	a.QueryString("q=hello%20world")
+	a.QueryString("tag=red&tag=blue")
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func upload(url, path string) (int, []byte, []error) {
+	return fiber.Post(url).SendFile(path).MultipartForm(nil).Bytes()
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `func remove(url string) []error {
+	// TODO: v3 sends no Content-Type with a request that has no body; v2 sent application/octet-stream
+	a := client.New().R().SetMethod("DELETE").SetURL(url)
+`)
+	assert.Contains(t, content, `func ping(url string) (int, string, []error) {
+	// TODO: v3 sends no Content-Type with a request that has no body; v2 sent application/octet-stream
+	return func() (int, string, []error) {
+`)
+	assert.Contains(t, content, `	// TODO: v3 encodes the query again, a space as +; v2 sent the query string as it was given
+	a.SetURL(strings.SplitN(url, "?", 2)[0] + "?" + "q=hello%20world")
+	a.SetURL(strings.SplitN(url, "?", 2)[0] + "?" + "tag=red&tag=blue")
+`)
+	assert.Contains(t, content, ".SetMethod(\"POST\").SetURL(url).AddFiles(client.AcquireFile(client.SetFilePath(path))).Send()")
+	assert.Equal(t, 2, strings.Count(content, "no Content-Type"))
+	assert.Equal(t, 1, strings.Count(content, "encodes the query"))
+	assert.NotContains(t, content, "TODO: migrate")
+
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 // A file that already has a name client keeps it: the package is imported under another

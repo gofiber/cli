@@ -21,6 +21,10 @@ const (
 	jsonAcceptNote = "// TODO: v3 sends a JSON body with Accept: application/json; v2 sent no Accept header"
 	// timeoutNote is put above a timeout moved to v3, which reports it with another error.
 	timeoutNote = "// TODO: v3 reports a timeout as client.ErrTimeoutOrCancel; v2 reported fasthttp.ErrTimeout"
+	// noBodyNote is put above a request with no body, but a GET or a HEAD, moved to v3.
+	noBodyNote = "// TODO: v3 sends no Content-Type with a request that has no body; v2 sent application/octet-stream"
+	// queryNote is put above a query string moved to v3 that v3 may send otherwise.
+	queryNote = "// TODO: v3 encodes the query again, a space as +; v2 sent the query string as it was given"
 
 	clientV3Path = "github.com/gofiber/fiber/v3/client"
 	// agentRequest is the Request of an agent of v2, and the name of its type
@@ -140,6 +144,11 @@ func migrateClientContent(content string) (string, bool) {
 		if ok && (!probe.sawJSON || !probe.sawAccept) && tx.run() {
 			src.edits = append(src.edits, tx.edits...)
 			tx.commitNotes()
+			if tx.noBody() {
+				if target := noteTarget(m.parents, av.creation); target != nil {
+					src.noteAbove(target, noBodyNote)
+				}
+			}
 			m.needBase64 = m.needBase64 || tx.base64
 			m.needTLS = m.needTLS || tx.tls
 			m.needStrings = m.needStrings || tx.strs
@@ -317,17 +326,20 @@ type agentTx struct {
 	cur   ast.Node              // the statement being migrated, for notes
 	av    agentVar
 	url   string // the URL last given to the request, for QueryString
-	edits []textEdit
+	// method is the method of the request, as far as the migration can tell, "?" when it cannot
+	method string
+	edits  []textEdit
 
 	results int
+	// files counts the files given before the multipart form of the agent
+	files int
 	// probing is the first run, which learns what the agent is given
 	probing bool
 	// what the agent is given: its options decide each other's migration
-	sawJSON, sawAccept, sawContentType, sawRawBody, sawMultipart bool
+	sawJSON, sawAccept, sawContentType, sawRawBody, sawMultipart, sawBody bool
 	// multipart is set when the agent writes a multipart form, which the files given before
-	// it go in; files counts them, and multipartDone is set once it is written
+	// it go in, and multipartDone once it is written
 	multipart, multipartDone bool
-	files                    int
 	// octetStream sets the Content-Type v2 sent with a body that had none
 	octetStream bool
 	base64      bool
@@ -416,6 +428,7 @@ func (tx *agentTx) newRequest(creation *ast.CallExpr, elems []chainElem) (string
 	var clientPart, requestPart strings.Builder
 	sel := creation.Fun.(*ast.SelectorExpr) //nolint:errcheck,forcetypeassert // isCreation checked it
 	if method, ok := agentMethods[sel.Sel.Name]; ok {
+		tx.method = method
 		tx.url = tx.m.src.text(creation.Args[0])
 		fmt.Fprintf(&requestPart, ".SetMethod(%q).SetURL(%s)", method, tx.url)
 	}
@@ -728,11 +741,15 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		}
 		return levelRequest, b.String(), true
 	case e.name == "Header.SetMethod" && n == 1:
+		tx.method = tx.methodName(args[0])
 		return levelRequest, ".SetMethod(" + text(0) + ")", true
 	case e.name == "SetRequestURI" && n == 1:
 		tx.url = text(0)
 		return levelRequest, ".SetURL(" + text(0) + ")", true
 	case e.name == "QueryString" && n == 1 && tx.url != "":
+		if !plainQuery(args[0]) {
+			tx.note(queryNote)
+		}
 		return levelRequest, ".SetURL(" + tx.withQuery(args[0]) + ")", true
 	case e.name == "BasicAuth" && n == 2:
 		return levelRequest, `.SetHeader("Authorization", ` + tx.basicAuth(args[0], args[1]) + ")", true
@@ -743,15 +760,19 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		return levelRequest, ".SetMaxRedirects(" + text(0) + ")", true
 	case e.name == "JSON" && n == 1:
 		tx.sawJSON = true
+		tx.sawBody = true
 		tx.note(jsonAcceptNote)
 		return levelRequest, ".SetJSON(" + text(0) + ")", true
 	case e.name == "XML" && n == 1:
+		tx.sawBody = true
 		return levelRequest, ".SetXML(" + text(0) + ")", true
 	case (e.name == "Body" || e.name == "SetBody") && n == 1:
 		tx.sawRawBody = true
+		tx.sawBody = true
 		return levelRequest, ".SetRawBody(" + text(0) + ")" + tx.octetStreamHeader(), true
 	case (e.name == "BodyString" || e.name == "SetBodyString") && n == 1:
 		tx.sawRawBody = true
+		tx.sawBody = true
 		return levelRequest, ".SetRawBody([]byte(" + text(0) + "))" + tx.octetStreamHeader(), true
 	case e.name == "Form" && n == 1:
 		// v2 sent the form as a raw body of the form type
@@ -760,6 +781,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		if id, ok := args[0].(*ast.Ident); ok && id.Name == identNil {
 			return levelRequest, form, true
 		}
+		tx.sawBody = true
 		return levelRequest, form + ".SetRawBody(" + tx.operand(args[0]) + ".QueryString())", true
 	case (e.name == "SendFile" && (n == 1 || n == 2)) || (e.name == "SendFiles" && n > 0):
 		// v2 sends a file in the multipart form that MultipartForm writes after it, and no
@@ -776,6 +798,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 			}
 		}
 		tx.files += len(files)
+		tx.sawBody = true
 		return levelRequest, ".AddFiles(" + strings.Join(files, ", ") + ")", true
 	case e.name == "MultipartForm" && n == 1:
 		// a multipart form of the files given before it, with no fields, is the body v3 sends
@@ -841,6 +864,46 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		return levelClient, ".SetJSONUnmarshal(" + text(0) + ")", true
 	}
 	return 0, "", false
+}
+
+// noBody reports whether v2 sent the request with the Content-Type of a body it did not have:
+// a request of a method other than GET and HEAD with no body.
+func (tx *agentTx) noBody() bool {
+	return !tx.sawBody && tx.method != "" && tx.method != "?" && tx.method != "GET" && tx.method != "HEAD"
+}
+
+// methodName returns the method that e names, a literal or a constant of Fiber, or "?".
+func (tx *agentTx) methodName(e ast.Expr) string {
+	switch m := e.(type) {
+	case *ast.BasicLit:
+		if s, err := strconv.Unquote(m.Value); err == nil {
+			return strings.ToUpper(s)
+		}
+	case *ast.SelectorExpr:
+		if isPkgSelector(m, tx.m.fiber, m.Sel.Name) && strings.HasPrefix(m.Sel.Name, "Method") {
+			return strings.ToUpper(strings.TrimPrefix(m.Sel.Name, "Method"))
+		}
+	}
+	return "?"
+}
+
+// plainQuery reports whether e is a query string that v3 sends as it is: a literal of
+// characters that it does not encode.
+func plainQuery(e ast.Expr) bool {
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return false
+	}
+	return !strings.ContainsFunc(s, func(r rune) bool { return !isPlainQueryRune(r) })
+}
+
+// isPlainQueryRune reports whether v3 sends r of a query string as it is.
+func isPlainQueryRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-._~=&", r)
 }
 
 // file returns a file of the client package for the path and the optional field name of a
@@ -990,11 +1053,11 @@ func (m *clientMigration) anonymousChains(handled map[*ast.CallExpr]bool) {
 		if hasResult(elems[:len(elems)-1]) {
 			return true
 		}
-		probe := &agentTx{m: m}
+		probe := &agentTx{m: m, probing: true}
 		if _, ok := probe.newRequest(creation, elems[:len(elems)-1]); !ok || (probe.sawJSON && probe.sawAccept) {
 			return true
 		}
-		tx := &agentTx{m: m, cur: noteTarget(m.parents, call), octetStream: probe.sawRawBody && !probe.sawContentType}
+		tx := &agentTx{m: m, cur: noteTarget(m.parents, call), octetStream: probe.sawRawBody && !probe.sawContentType, multipart: probe.sawMultipart}
 		req, ok := tx.newRequest(creation, elems[:len(elems)-1])
 		if !ok {
 			return true
@@ -1004,6 +1067,9 @@ func (m *clientMigration) anonymousChains(handled map[*ast.CallExpr]bool) {
 			return true
 		}
 		m.src.replace(call, text)
+		if tx.noBody() {
+			tx.note(noBodyNote)
+		}
 		tx.commitNotes()
 		m.needClient = true
 		m.needBase64 = m.needBase64 || tx.base64
