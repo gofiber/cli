@@ -63,6 +63,9 @@ func migrateFaviconContent(content string) string {
 	if m.needOS {
 		out = addImport(out, "os")
 	}
+	if m.needCmp {
+		out = addImport(out, "cmp")
+	}
 	return out
 }
 

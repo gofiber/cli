@@ -463,3 +463,37 @@ func register(app *fiber.App) {
 	}`)
 	assert.Contains(t, content, "\t// TODO: v3 takes the PathPrefix of the file system as the root of static.New\n\tapp.Use(\"/\", static.New(\"\", cfg))\n")
 }
+
+// http.Dir("") served the working directory, but os.DirFS("") fails on every open: an empty
+// root is ".", and a root known only at run time is "." when it is empty, evaluated once.
+func Test_MigrateFilesystemMiddleware_EmptyDirRoot(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"net/http"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v2/middleware/filesystem"
+)
+
+func register(app *fiber.App, root string) {
+	app.Use("/cwd", filesystem.New(filesystem.Config{Root: http.Dir("")}))
+	app.Use("/root", filesystem.New(filesystem.Config{Root: http.Dir(root)}))
+	app.Get("/file", func(c fiber.Ctx) error {
+		return filesystem.SendFile(c, http.Dir(""), "index.html")
+	})
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateFilesystemMiddleware(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `app.Use("/cwd", static.New("", static.Config{FS: os.DirFS(".")}))`)
+	assert.Contains(t, content, `app.Use("/root", static.New("", static.Config{FS: os.DirFS(cmp.Or(root, "."))}))`)
+	assert.Contains(t, content, `return c.SendFile("index.html", fiber.SendFile{FS: os.DirFS(".")})`)
+	assert.Contains(t, content, "\t\"cmp\"\n")
+}

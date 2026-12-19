@@ -130,6 +130,9 @@ func migrateFilesystemContent(content string) string {
 	if m.needOS {
 		out = addImport(out, "os")
 	}
+	if m.needCmp {
+		out = addImport(out, "cmp")
+	}
 	if m.needFiber && m.addFiber {
 		out = addImport(out, fiberV3Path)
 	}
@@ -138,13 +141,15 @@ func migrateFilesystemContent(content string) string {
 
 // filesystemMigration migrates the uses of the filesystem middleware in a file.
 type filesystemMigration struct {
-	src                         *sourceEdits
-	name, static, http, fiber   string
-	needOS, needFiber, addFiber bool
+	src                                  *sourceEdits
+	name, static, http, fiber            string
+	needOS, needCmp, needFiber, addFiber bool
 }
 
 // fs returns the fs.FS of v3 that the http.FileSystem e of v2 serves: the directory of
-// http.Dir, the file system that http.FS wraps; "" for another one.
+// http.Dir, the file system that http.FS wraps; "" for another one. http.Dir served the
+// working directory for an empty root, where os.DirFS fails on every open, so an empty
+// root is ".", and one known only at run time is "." when it is empty.
 func (m *filesystemMigration) fs(e ast.Expr) string {
 	call, ok := e.(*ast.CallExpr)
 	if !ok || len(call.Args) != 1 || m.http == "" {
@@ -153,7 +158,14 @@ func (m *filesystemMigration) fs(e ast.Expr) string {
 	switch {
 	case isPkgSelector(call.Fun, m.http, "Dir"):
 		m.needOS = true
-		return "os.DirFS(" + m.src.text(call.Args[0]) + ")"
+		root := m.src.text(call.Args[0])
+		if v, ok := stringValue(call.Args[0]); !ok {
+			m.needCmp = true
+			root = "cmp.Or(" + root + `, ".")`
+		} else if v == "" {
+			root = `"."`
+		}
+		return "os.DirFS(" + root + ")"
 	case isPkgSelector(call.Fun, m.http, "FS"):
 		return m.src.text(call.Args[0])
 	}
