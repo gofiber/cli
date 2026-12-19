@@ -505,8 +505,8 @@ func Test_Migrate_WithHash(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.1-0.20200102030405-"+hash[:12]+`"}`))
 
 	cmd := newMigrateCmd()
 	setupCmd()
@@ -539,8 +539,8 @@ func Test_Migrate_WithHash_UpdatePseudoVersion(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-03T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.1-0.20200103030405-"+hash[:12]+`"}`))
 
 	cmd := newMigrateCmd()
 	setupCmd()
@@ -574,8 +574,8 @@ func Test_Migrate_WithHash_DowngradeWithForce(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.1-0.20200102030405-"+hash[:12]+`"}`))
 
 	t.Run("without force", func(t *testing.T) {
 		cmd := newMigrateCmd()
@@ -664,8 +664,8 @@ func Test_Migrate_WithHash_RequireBlock(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.0-beta.5.0.20200102030405-"+hash[:12]+`"}`))
 
 	cmd := newMigrateCmd()
 	setupCmd()
