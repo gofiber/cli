@@ -3,6 +3,8 @@ package v3_test
 import (
 	"bytes"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -146,7 +148,8 @@ func main() {
 }
 
 // A logger of the app made for the AllLogger of v2 does not implement the one of v3, which
-// takes an any in WithContext and has a method Logger: its WithContext gets a note.
+// takes an any in WithContext and has a method Logger. Its WithContext takes an any, and it gets
+// a method Logger that returns the logger itself.
 func Test_MigrateLoggerGenerics_CustomLogger(t *testing.T) {
 	t.Parallel()
 
@@ -161,7 +164,9 @@ import (
 
 type myLogger struct{ log.CommonLogger }
 
-func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return l }
+func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return l } // the same logger
+
+var _ log.AllLogger = &myLogger{}
 `)
 
 	var buf bytes.Buffer
@@ -169,9 +174,147 @@ func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return l 
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, "// TODO: the AllLogger of v3 takes WithContext(ctx any) and a method Logger() that returns the logger beneath: change this logger by hand\n"+
-		"func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return l }\n")
+	assert.Contains(t, content, "func (l *myLogger) WithContext(ctx any) log.CommonLogger { return l } // the same logger\n\n"+
+		"// Logger returns the logger, for the AllLogger of v3.\n"+
+		"func (l *myLogger) Logger() any { return l }\n")
+	assert.Contains(t, content, "var _ log.AllLogger[any] = &myLogger{}\n")
+	assert.NotContains(t, content, "context")
+	assert.NotContains(t, content, "TODO")
 
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
+}
+
+// A WithContext that uses its context gets it from the any of v3, so that its body stays.
+func Test_MigrateLoggerGenerics_CustomLoggerUsesContext(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"context"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+type ctxLogger struct {
+	log.CommonLogger
+	ctx context.Context
+}
+
+func (c ctxLogger) WithContext(ctx context.Context) log.CommonLogger {
+	c.ctx = ctx
+	return c
+}
+
+func (ctxLogger) Fields(ctx context.Context) []any { return nil }
+
+type valueLogger struct{ log.CommonLogger }
+
+func (*valueLogger) WithContext(ctx context.Context) log.CommonLogger {
+	return &valueLogger{CommonLogger: log.WithContext(ctx)}
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `func (c ctxLogger) WithContext(v any) log.CommonLogger {
+	ctx, _ := v.(context.Context)
+	c.ctx = ctx
+	return c
+}
+
+// Logger returns the logger, for the AllLogger of v3.
+func (c ctxLogger) Logger() any { return c }
+`)
+	assert.Contains(t, content, "func (ctxLogger) Fields(ctx context.Context) []any { return nil }\n")
+	assert.Contains(t, content, `func (*valueLogger) WithContext(v any) log.CommonLogger {
+	ctx, _ := v.(context.Context)
+	return &valueLogger{CommonLogger: log.WithContext(ctx)}
+}
+
+// Logger returns the logger, for the AllLogger of v3.
+func (l *valueLogger) Logger() any { return l }
+`)
+	assert.NotContains(t, content, "TODO")
+
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
+
+// A logger whose type has a field named Logger, as one that embeds the *log.Logger of the
+// standard library, in any file of its package, cannot have the method Logger: its WithContext
+// takes an any, and gets a note.
+func Test_MigrateLoggerGenerics_CustomLoggerLoggerField(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "types.go"), []byte(`package main
+
+import stdlog "log"
+
+type myLogger struct {
+	*stdlog.Logger
+}
+`), 0o600))
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"context"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return nil }
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "// TODO: the AllLogger of v3 needs a method Logger(), which the field Logger of myLogger rules out: rename the field, then add func (l *myLogger) Logger() any { return l }\n"+
+		"func (l *myLogger) WithContext(ctx any) log.CommonLogger { return nil }\n")
+	assert.NotContains(t, content, "\nfunc (l *myLogger) Logger()")
+
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
+
+// A logger that has a method Logger already keeps it.
+func Test_MigrateLoggerGenerics_CustomLoggerWithLoggerMethod(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"context"
+	stdlog "log"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+type wrapped struct {
+	log.CommonLogger
+	std *stdlog.Logger
+}
+
+func (w *wrapped) Logger() *stdlog.Logger { return w.std }
+
+func (w *wrapped) WithContext(ctx context.Context) log.CommonLogger { return w }
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "func (w *wrapped) WithContext(ctx any) log.CommonLogger { return w }\n")
+	assert.Equal(t, 1, strings.Count(content, ") Logger()"))
+	assert.NotContains(t, content, "TODO")
 }

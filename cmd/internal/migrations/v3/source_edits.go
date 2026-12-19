@@ -482,3 +482,12 @@ func configFields(lit *ast.CompositeLit) map[string]int {
 func fieldValue(lit *ast.CompositeLit, i int) ast.Expr {
 	return lit.Elts[i].(*ast.KeyValueExpr).Value //nolint:errcheck,forcetypeassert // configFields found it
 }
+
+// lineEnd returns the offset just past the end of the line that offset i is on, its newline
+// included.
+func lineEnd(s string, i int) int {
+	if j := strings.IndexByte(s[i:], '\n'); j >= 0 {
+		return i + j + 1
+	}
+	return len(s)
+}
