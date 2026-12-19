@@ -18,7 +18,7 @@ fiber migrate --to 3.0.0
 ## Flags
 
 - `-t`, `--to` – Target version to migrate to. Defaults to the latest release
-- `--hash` – Commit hash for the Fiber version when migrating to a pseudo version
+- `--hash` – Commit hash for the Fiber version when migrating to a pseudo version: the version that the Go module proxy gives the commit, of the major of `--to`
 - `--third-party` – Refresh third-party modules like `contrib`, `storage`, or `template`. Provide a comma-separated list (e.g. `--third-party=contrib,storage`) and append `@<commit>` to pin to a specific commit
 - `-f`, `--force` – Force migration even if already on the target version
 - `-s`, `--skip_go_mod` – Skip running `go mod tidy`, `go mod download`, and `go mod vendor`. Without it, `go mod vendor` runs only in modules that already have a `vendor` directory

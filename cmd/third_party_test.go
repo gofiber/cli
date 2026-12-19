@@ -376,6 +376,86 @@ require github.com/gofiber/storage/redis/v3 v3.6.6
 	assert.NotContains(t, buf.String(), "Skipping")
 }
 
+// A pinned commit that pins no module, such as a mistyped one, fails, and so does one that the
+// Go module proxy gives no answer for: neither leaves the project half pinned.
+func Test_refreshStorage_HashFailures(t *testing.T) {
+	write := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(`package main
+
+import (
+	_ "github.com/gofiber/storage/mongodb/v2"
+	_ "github.com/gofiber/storage/redis/v3"
+)
+`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module test\n\nrequire (\n\tgithub.com/gofiber/storage/mongodb/v2 v2.2.0\n\tgithub.com/gofiber/storage/redis/v3 v3.6.6\n)\n"), 0o600))
+		return dir
+	}
+	const proxy = "https://proxy.golang.org/github.com/gofiber/storage/"
+
+	t.Run("unknown commit", func(t *testing.T) {
+		httpmock.Activate()
+		defer httpmock.DeactivateAndReset()
+		clearHTTPCache()
+		t.Cleanup(clearHTTPCache)
+		httpmock.RegisterResponder(http.MethodGet, proxy+"mongodb/v2/@v/0000000.info", httpmock.NewStringResponder(http.StatusNotFound, "not found: unknown revision 0000000"))
+		httpmock.RegisterResponder(http.MethodGet, proxy+"redis/v3/@v/0000000.info", httpmock.NewStringResponder(http.StatusGone, "not found: unknown revision 0000000"))
+
+		dir := write(t)
+		_, err := refreshStorage(&cobra.Command{}, dir, "0000000")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "commit 0000000")
+		assert.Contains(t, err.Error(), "unknown revision 0000000")
+	})
+
+	t.Run("no answer", func(t *testing.T) {
+		httpmock.Activate()
+		defer httpmock.DeactivateAndReset()
+		clearHTTPCache()
+		t.Cleanup(clearHTTPCache)
+		httpmock.RegisterResponder(http.MethodGet, proxy+"mongodb/v2/@v/d05c8673c24b.info", httpmock.NewStringResponder(http.StatusServiceUnavailable, "unavailable"))
+		httpmock.RegisterResponder(http.MethodGet, proxy+"redis/v3/@v/d05c8673c24b.info",
+			httpmock.NewStringResponder(http.StatusOK, `{"Version":"v3.6.6-0.20261215072330-d05c8673c24b"}`))
+
+		dir := write(t)
+		_, err := refreshStorage(&cobra.Command{}, dir, "d05c8673c24b")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "github.com/gofiber/storage/mongodb/v2")
+		gm, err := os.ReadFile(filepath.Join(dir, "go.mod")) // #nosec G304
+		require.NoError(t, err)
+		assert.Contains(t, string(gm), "github.com/gofiber/storage/redis/v3 v3.6.6\n")
+	})
+}
+
+// A contrib commit that pins no module fails too.
+func Test_refreshContrib_UnknownHash(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nimport _ \"github.com/gofiber/contrib/v3/monitor\"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module test\n\nrequire github.com/gofiber/contrib/v3/monitor v1.2.11\n"), 0o600))
+
+	old := latestContribVersionFn
+	latestContribVersionFn = func(string) string { return "v1.2.11" }
+	defer func() { latestContribVersionFn = old }()
+
+	httpmock.Activate()
+	defer httpmock.DeactivateAndReset()
+	clearHTTPCache()
+	t.Cleanup(clearHTTPCache)
+	httpmock.RegisterResponder(http.MethodGet, "https://proxy.golang.org/github.com/gofiber/contrib/v3/monitor/@v/0000000.info",
+		httpmock.NewStringResponder(http.StatusNotFound, "not found: unknown revision 0000000"))
+
+	_, err := refreshContrib(&cobra.Command{}, dir, "0000000")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "commit 0000000")
+
+	// a module whose latest release the proxy gives no answer for cannot be pinned either
+	latestContribVersionFn = func(string) string { return "" }
+	_, err = refreshContrib(&cobra.Command{}, dir, "0000000")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "github.com/gofiber/contrib/v3/monitor")
+}
+
 // A module that a pinned commit does not hold at the major the project uses, such as one that
 // moved to another major, stays as the project requires it, with a line that says why; the
 // others are pinned.

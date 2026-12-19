@@ -77,6 +77,7 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 			}
 		}
 	} else {
+		var unpinned []unpinnedModule
 		for _, m := range modules {
 			targetModule := internal.NormalizeContribModule(m)
 			if _, ok := seenModules[targetModule]; ok {
@@ -86,17 +87,23 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 			// the major of the latest release names the module at the commit
 			latest := latestContribVersionFn(targetModule)
 			if latest == "" {
-				continue
+				return false, fmt.Errorf("pin %s%s to commit %s: the Go module proxy gave no release of it", contribModulePrefix, targetModule, hash)
 			}
 			path := contribModulePrefix + targetModule + majorPath(majorFromVersion(latest))
 			v, err := commitVersion(path, hash)
-			if err != nil {
-				// the commit does not hold the module at this major, as when it moved to another
-				cmd.Printf("Could not pin %s to commit %s: %v; it stays as the project requires it\n", path, hash, err)
+			var notAt notAtCommitError
+			switch {
+			case errors.As(err, &notAt):
+				unpinned = append(unpinned, unpinnedModule{path: path, err: err})
 				continue
+			case err != nil:
+				return false, fmt.Errorf("pin %s to commit %s: %w", path, hash, err)
 			}
 			versions[targetModule] = v
 			explicit[targetModule] = true
+		}
+		if err := reportUnpinned(cmd, hash, "contrib", unpinned, len(versions)); err != nil {
+			return false, err
 		}
 	}
 	if len(versions) == 0 {
@@ -231,6 +238,7 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string,
 	}
 
 	versions := make(map[string]string, len(modules))
+	var unpinned []unpinnedModule
 	for _, mod := range slices.Sorted(maps.Keys(modules)) {
 		major := modules[mod]
 		if hash != "" {
@@ -239,10 +247,13 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string,
 				path += "/" + major
 			}
 			v, err := commitVersion(path, hash)
-			if err != nil {
-				// the commit does not hold the module at this major, as when it moved to another
-				cmd.Printf("Could not pin %s to commit %s: %v; it stays as the project requires it\n", path, hash, err)
+			var notAt notAtCommitError
+			switch {
+			case errors.As(err, &notAt):
+				unpinned = append(unpinned, unpinnedModule{path: path, err: err})
 				continue
+			case err != nil:
+				return false, fmt.Errorf("pin %s to commit %s: %w", path, hash, err)
 			}
 			versions[mod] = v
 			continue
@@ -260,6 +271,11 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string,
 		}
 		if latest != "" {
 			versions[mod] = latest
+		}
+	}
+	if hash != "" {
+		if err := reportUnpinned(cmd, hash, repo, unpinned, len(versions)); err != nil {
+			return false, err
 		}
 	}
 	if len(versions) == 0 {
@@ -529,6 +545,9 @@ func commitVersion(path, hash string) (string, error) {
 		if msg == "" {
 			msg = http.StatusText(status)
 		}
+		if status == http.StatusNotFound || status == http.StatusGone {
+			return "", notAtCommitError(msg)
+		}
 		return "", errors.New(msg)
 	}
 	var info struct {
@@ -542,6 +561,38 @@ func commitVersion(path, hash string) (string, error) {
 	}
 	return info.Version, nil
 }
+
+// unpinnedModule is a module that a pinned commit does not hold, and the answer of the proxy.
+type unpinnedModule struct {
+	err  error
+	path string
+}
+
+// reportUnpinned tells of the modules that a pinned commit does not hold, which stay as the
+// project requires them, given that it pinned others. A commit that pins no module is an error:
+// a mistyped one, or one of another repository.
+func reportUnpinned(cmd *cobra.Command, hash, repo string, unpinned []unpinnedModule, pinned int) error {
+	if len(unpinned) == 0 {
+		return nil
+	}
+	if pinned == 0 {
+		reasons := make([]string, 0, len(unpinned))
+		for _, u := range unpinned {
+			reasons = append(reasons, u.path+": "+u.err.Error())
+		}
+		return fmt.Errorf("commit %s pins no module of %s: %s", hash, repo, strings.Join(reasons, "; "))
+	}
+	for _, u := range unpinned {
+		cmd.Printf("Could not pin %s to commit %s: %v; it stays as the project requires it\n", u.path, hash, u.err)
+	}
+	return nil
+}
+
+// notAtCommitError is the answer of the Go module proxy that a commit does not hold a module, at
+// least not under the path asked: no such commit, or a module that moved to another major.
+type notAtCommitError string
+
+func (e notAtCommitError) Error() string { return string(e) }
 
 // proxyGET asks the Go module proxy for the file of the module at path: the list of its
 // versions, with an empty version, or the .info or .mod of a version.
