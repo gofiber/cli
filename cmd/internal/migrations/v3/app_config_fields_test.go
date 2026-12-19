@@ -76,3 +76,82 @@ func build() *fiber.App {
 	require.NoError(t, v3.MigrateAppConfigFields(newCmd(&buf), dir, nil, nil))
 	assert.Empty(t, buf.String())
 }
+
+// A config written on one line that loses ETag keeps the edits made inside the fields that
+// stay, as the removal of ETag from a config nested in its ErrorHandler.
+func Test_MigrateAppConfigFields_NestedInline(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	app := fiber.New(fiber.Config{ETag: false, ErrorHandler: func(c fiber.Ctx, err error) error {
+		_ = fiber.New(fiber.Config{ETag: false, AppName: "inner"})
+		return err
+	}})
+	_ = app
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateAppConfigFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+		_ = fiber.New(fiber.Config{AppName: "inner"})
+		return err
+	}})
+	_ = app
+}
+`, readFile(t, file))
+}
+
+// A config with fields that share lines keeps its lines when ETag leaves it.
+func Test_MigrateAppConfigFields_SharedLines(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	a := fiber.New(fiber.Config{
+		AppName: "a", ETag: false,
+		ServerHeader: "a",
+	})
+	b := fiber.New(fiber.Config{
+		AppName: "b",
+		ETag: false, ServerHeader: "b",
+	})
+	_, _ = a, b
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateAppConfigFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	a := fiber.New(fiber.Config{
+		AppName:      "a",
+		ServerHeader: "a",
+	})
+	b := fiber.New(fiber.Config{
+		AppName:      "b",
+		ServerHeader: "b",
+	})
+	_, _ = a, b
+}
+`, readFile(t, file))
+}

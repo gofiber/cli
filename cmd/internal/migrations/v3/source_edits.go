@@ -354,11 +354,12 @@ type elementEdit struct {
 	drop       bool
 }
 
-// dropElements removes the elements of lit for which drop reports true, with the comma
-// and a line comment behind them. A non-empty note takes the place of its element: on the
-// element's line in a literal whose elements stand on lines of their own, above the line
-// of the literal otherwise. A literal left with neither elements nor notes is written as
-// {}, and one written on a single line has its kept elements joined anew.
+// dropElements removes the elements of lit for which drop reports true: an element that
+// stands on lines of its own with its lines, its comma and line comment included, another
+// with the comma that parts it from the elements that stay. A non-empty note takes the
+// place of its element: on the element's line for an element on lines of its own, above
+// the line of the literal otherwise. A literal left with neither elements nor notes is
+// written as {}; the elements that stay keep their text and their lines.
 func (s *sourceEdits) dropElements(lit *ast.CompositeLit, drop func(i int) (bool, string)) {
 	s.editElements(lit, func(i int) elementEdit {
 		ok, note := drop(i)
@@ -368,70 +369,90 @@ func (s *sourceEdits) dropElements(lit *ast.CompositeLit, drop func(i int) (bool
 
 // editElements changes the elements of lit as edit says: the elements that go are removed
 // as dropElements removes them, and an element that stays with a new text gets it in
-// place of its own.
+// place of its own. The text of the elements that stay is left as it is otherwise, so
+// that the edits made inside them are kept.
 func (s *sourceEdits) editElements(lit *ast.CompositeLit, edit func(i int) elementEdit) {
-	type dropped struct {
-		note       string
-		start, end int
-		ownLine    bool
-	}
-	type swap struct {
-		e    ast.Expr
-		text string
-	}
-	var gone []dropped
-	var kept []string
-	var swaps []swap
-	ownLines, notes := true, false
+	eds := make([]elementEdit, len(lit.Elts))
+	kept, notes := 0, false
 	for i, e := range lit.Elts {
-		ed := edit(i)
-		if !ed.drop {
-			text := s.text(e)
-			if ed.text != "" {
-				text = ed.text
-				swaps = append(swaps, swap{e: e, text: ed.text})
-			}
-			kept = append(kept, text)
+		eds[i] = edit(i)
+		if eds[i].drop {
+			notes = notes || eds[i].note != ""
 			continue
 		}
-		start, end, own := s.ownsLine(e)
-		ownLines = ownLines && own
-		notes = notes || ed.note != ""
-		gone = append(gone, dropped{note: ed.note, start: start, end: end, ownLine: own})
-	}
-	if len(gone) == 0 || (ownLines && (len(kept) > 0 || notes)) {
-		for _, sw := range swaps {
-			s.replace(sw.e, sw.text)
+		kept++
+		if eds[i].text != "" {
+			s.replace(e, eds[i].text)
 		}
 	}
-	if len(gone) == 0 {
+	if kept == len(lit.Elts) {
 		return
 	}
-	switch {
-	case ownLines && (len(kept) > 0 || notes):
-		for _, g := range gone {
+	if kept == 0 && (!notes || !s.ownLines(lit.Elts)) {
+		for _, ed := range eds {
+			if ed.note != "" {
+				s.noteAbove(lit, ed.note)
+			}
+		}
+		s.edits = append(s.edits, textEdit{start: s.offset(lit.Lbrace) + 1, end: s.offset(lit.Rbrace)})
+		return
+	}
+	for i := 0; i < len(lit.Elts); i++ {
+		if !eds[i].drop {
+			continue
+		}
+		j := i
+		for j+1 < len(lit.Elts) && eds[j+1].drop {
+			j++
+		}
+		s.dropRun(lit, eds, i, j)
+		i = j
+	}
+}
+
+// ownLines reports whether each of elts stands on lines of its own.
+func (s *sourceEdits) ownLines(elts []ast.Expr) bool {
+	for _, e := range elts {
+		if _, _, ok := s.ownsLine(e); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// dropRun removes the elements i to j of lit, which go as eds says. Elements that stand on
+// lines of their own go with their lines, a note taking the place of each that has one.
+// Others go with the comma and the white space that part them from the element behind
+// them when it is on the same line or the run starts the literal, and from the element in
+// front of them otherwise, so that the lines of the elements that stay are kept. Their
+// notes go above the line of the literal.
+func (s *sourceEdits) dropRun(lit *ast.CompositeLit, eds []elementEdit, i, j int) {
+	if s.ownLines(lit.Elts[i : j+1]) {
+		for k := i; k <= j; k++ {
+			start, end, _ := s.ownsLine(lit.Elts[k])
 			text := ""
-			if g.note != "" {
-				indentEnd := g.start
+			if eds[k].note != "" {
+				indentEnd := start
 				for indentEnd < len(s.content) && (s.content[indentEnd] == ' ' || s.content[indentEnd] == '\t') {
 					indentEnd++
 				}
-				text = s.content[g.start:indentEnd] + g.note + "\n"
+				text = s.content[start:indentEnd] + eds[k].note + "\n"
 			}
-			s.edits = append(s.edits, textEdit{start: g.start, end: g.end, text: text})
+			s.edits = append(s.edits, textEdit{start: start, end: end, text: text})
 		}
-	default:
-		for _, g := range gone {
-			if g.note != "" {
-				s.noteAbove(lit, g.note)
-			}
-		}
-		s.edits = append(s.edits, textEdit{
-			start: s.offset(lit.Lbrace) + 1,
-			end:   s.offset(lit.Rbrace),
-			text:  strings.Join(kept, ", "),
-		})
+		return
 	}
+	for k := i; k <= j; k++ {
+		if eds[k].note != "" {
+			s.noteAbove(lit, eds[k].note)
+		}
+	}
+	if next := j + 1; next < len(lit.Elts) &&
+		(i == 0 || s.fset.Position(lit.Elts[j].End()).Line == s.fset.Position(lit.Elts[next].Pos()).Line) {
+		s.edits = append(s.edits, textEdit{start: s.offset(lit.Elts[i].Pos()), end: s.offset(lit.Elts[next].Pos())})
+		return
+	}
+	s.edits = append(s.edits, textEdit{start: s.offset(lit.Elts[i-1].End()), end: s.offset(lit.Elts[j].End())})
 }
 
 // parents maps each node of the file to the node that holds it.

@@ -125,3 +125,26 @@ var mw = basicauth.New(basicauth.Config{
 })
 `, readFile(t, file))
 }
+
+// A config written on one line keeps the hash of its Users when a context field leaves it.
+func Test_MigrateBasicauthConfig_InlineHashesKeptUsers(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v2/middleware/basicauth"
+
+var mw = basicauth.New(basicauth.Config{Users: map[string]string{"john": "doe"}, ContextUsername: "user"})
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateBasicauthConfig(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v2/middleware/basicauth"
+
+var mw = basicauth.New(basicauth.Config{Users: map[string]string{"john": "{SHA256}eZ75KhGvkY4/t0HfQpNPO1aO0tk6wd908bjUGieTKm8="}})
+`, readFile(t, file))
+}

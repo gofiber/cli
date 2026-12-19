@@ -160,8 +160,8 @@ func migrateHealthcheckContent(content string) string {
 // apart into a config of its liveness probe, with a note: the readiness probe and the
 // endpoints have no place in it.
 func migrateHealthcheckConfigs(content string) string {
-	// The probe is renamed first, so that a literal written on one line, which is
-	// written anew when its other fields are removed, keeps the new name.
+	// The probe is renamed in a pass of its own, before the fields that have no place in
+	// the config are removed.
 	content = editHealthcheckConfigs(content, func(src *sourceEdits, lit *ast.CompositeLit) {
 		for _, e := range lit.Elts {
 			if kv, ok := e.(*ast.KeyValueExpr); ok {
