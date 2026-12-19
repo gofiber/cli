@@ -92,6 +92,10 @@ var _ = keyauth.New(keyauth.Config{
 	assert.Contains(t, content, "Validator:  validator,")
 	assert.Contains(t, content, "ContextKey: authKey,")
 	assert.Contains(t, buf.String(), "Migrating keyauth middleware configs")
+
+	// a second run leaves the config to the note
+	require.NoError(t, v3.MigrateKeyAuthConfig(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 // The lookup of v2 cut the AuthScheme from the header only when the config set one, or set

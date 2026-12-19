@@ -68,6 +68,10 @@ var _ = jwtware.New(jwtware.Config{
 	assert.Contains(t, content, "// TODO: migrate TokenLookup: strings.Join([]string{\"header:Authorization\"}, \",\")")
 	assert.NotContains(t, content, "AuthScheme")
 	assert.Contains(t, buf.String(), "Migrating jwt middleware configs")
+
+	// a second run leaves the config to the note
+	require.NoError(t, v3.MigrateJWTExtractor(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 func Test_MigrateJWTExtractor_CustomAlias(t *testing.T) {
