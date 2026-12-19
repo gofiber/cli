@@ -33,7 +33,9 @@ var testingPath = regexp.MustCompile(`^testing$`)
 type listenerSetting struct {
 	field, value string
 	fiberConst   string
-	portable     bool
+	// ident is the name of the variable that the value is, for a value that is no constant
+	ident    string
+	portable bool
 }
 
 func (l listenerSetting) String() string { return l.render("") }
@@ -79,6 +81,9 @@ type listenerSite struct {
 	binding  string         // the expression the app is assigned to, "" when it is not
 	settings listenerSettings
 	bound    bool
+	// reread is set for an app whose settings may not be what they were when the app was
+	// made by the time its Listen reads them: they are left as notes
+	reread bool
 }
 
 // listenCall is a call of Listen or Listener that may be one of an app of Fiber.
@@ -210,7 +215,7 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 	needFiber := false
 	for _, s := range f.sites {
 		var note func(old string, set listenerSetting) string
-		if !s.bound && action == orphanNote && !f.test {
+		if (!s.bound && action == orphanNote && !f.test) || s.reread {
 			note = func(old string, set listenerSetting) string {
 				return fmt.Sprintf("// TODO: migrate %s: %s (%s in the fiber.ListenConfig of this app's Listen)", old, set.value, set)
 			}
@@ -246,7 +251,7 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 		switch {
 		case c.bound:
 			for _, s := range f.sites {
-				if s.bound && f.callTakes(c, s) {
+				if s.bound && !s.reread && f.callTakes(c, s) {
 					needFiber = f.applyListenSettings(c.call, c.cfg, s.settings) || needFiber
 				}
 			}
@@ -433,8 +438,44 @@ func analyzeListenerFile(content string) *listenerFile {
 				}
 			}
 		}
+		// An app listened after it is made reads at its Listen what its config read when it
+		// was made: only a constant, or a variable the function does not set again, is the same.
+		if s.bound && s.direct == nil {
+			for _, set := range s.settings {
+				if !set.portable && (set.ident == "" || assignedIn(s.fn, set.ident)) {
+					s.reread = true
+				}
+			}
+		}
 	}
 	return f
+}
+
+// assignedIn reports whether fn sets the variable name after its declaration: assigns it, steps
+// it, or takes its address.
+func assignedIn(fn ast.Node, name string) bool {
+	if fn == nil {
+		return true
+	}
+	isName := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	set := false
+	ast.Inspect(fn, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			set = set || (n.Tok != token.DEFINE && slices.ContainsFunc(n.Lhs, isName))
+		case *ast.IncDecStmt:
+			set = set || isName(n.X)
+		case *ast.UnaryExpr:
+			set = set || (n.Op == token.AND && isName(n.X))
+		case *ast.RangeStmt:
+			set = set || (n.Tok == token.ASSIGN && ((n.Key != nil && isName(n.Key)) || (n.Value != nil && isName(n.Value))))
+		}
+		return !set
+	})
+	return set
 }
 
 // site returns the listener settings of a fiber.Config literal and how its app is held, or
@@ -472,6 +513,9 @@ func (f *listenerFile) site(lit *ast.CompositeLit, parents map[ast.Node]ast.Node
 			set.portable = true
 		case *ast.Ident:
 			set.portable = v.Name == identTrue || v.Name == identFalse
+			if !set.portable {
+				set.ident = v.Name
+			}
 		case *ast.SelectorExpr:
 			if isPkgSelector(v, f.fiber, v.Sel.Name) {
 				set.portable, set.fiberConst = true, v.Sel.Name

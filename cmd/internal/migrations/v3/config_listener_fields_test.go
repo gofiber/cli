@@ -650,3 +650,46 @@ func Run(w Queue) error {
 	assert.Equal(t, workerContent, readFile(t, worker))
 	assert.Contains(t, readFile(t, app), "// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)")
 }
+
+// A setting moves from the config to the Listen of its app only when it means the same there:
+// a constant, or a variable that the function does not set again. Another value is read where
+// the config is made, so it is left as a note.
+func Test_MigrateConfigListenerFields_ValueSetAgain(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func run() {
+	prefork := true
+	app := fiber.New(fiber.Config{Prefork: prefork})
+	prefork = false
+	_ = prefork
+	app.Listen(":3000")
+}
+
+func param(prefork bool) {
+	app := fiber.New(fiber.Config{Prefork: prefork})
+	app.Listen(":3001")
+}
+
+func call() {
+	app := fiber.New(fiber.Config{Prefork: decide()})
+	app.Listen(":3002")
+}
+
+func decide() bool { return true }
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t// TODO: migrate Prefork: prefork (EnablePrefork: prefork in the fiber.ListenConfig of this app's Listen)\n")
+	assert.Contains(t, content, "\tapp.Listen(\":3000\")\n")
+	assert.Contains(t, content, "\tapp.Listen(\":3001\", fiber.ListenConfig{EnablePrefork: prefork})\n")
+	assert.Contains(t, content, "\t// TODO: migrate Prefork: decide() (EnablePrefork: decide() in the fiber.ListenConfig of this app's Listen)\n")
+	assert.Contains(t, content, "\tapp.Listen(\":3002\")\n")
+}
