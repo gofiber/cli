@@ -66,6 +66,13 @@ of contrib, which gives a token of golang-jwt v5 where the standalone one gave o
 each Go module that used it, every import of `github.com/golang-jwt/jwt/v4` moves to v5,
 with a `// TODO:` note above it.
 
+The i18n middleware of contrib for v3 is a translator. A package whose one i18n
+middleware is a handler of a `Use` of its own gets a translator in a variable of the
+package, and its calls of `Localize` and `MustLocalize` become methods of the
+translator; other uses get a `// TODO:` note. The sentry middleware of contrib for v3
+brings a sentry-go without `Scope.SetExtra`: each extra of its module becomes a context
+of its own, which Sentry shows under Contexts, with a note.
+
 A `replace` of a module that moves to a new path stays in `go.mod` as it was, with a
 `// TODO:` note above it that names the new path: it points at a copy or a fork of the
 module for v2, which does not stand in for the module for v3. Port the copy to v3 and
