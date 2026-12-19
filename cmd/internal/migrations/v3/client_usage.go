@@ -769,7 +769,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 	case (e.name == "Body" || e.name == "SetBody") && n == 1:
 		tx.sawRawBody = true
 		tx.sawBody = true
-		return levelRequest, ".SetRawBody(" + text(0) + ")" + tx.octetStreamHeader(), true
+		return levelRequest, ".SetRawBody(" + tx.copied(args[0]) + ")" + tx.octetStreamHeader(), true
 	case (e.name == "BodyString" || e.name == "SetBodyString") && n == 1:
 		tx.sawRawBody = true
 		tx.sawBody = true
@@ -782,7 +782,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 			return levelRequest, form, true
 		}
 		tx.sawBody = true
-		return levelRequest, form + ".SetRawBody(" + tx.operand(args[0]) + ".QueryString())", true
+		return levelRequest, form + ".SetRawBody(append([]byte(nil), " + tx.operand(args[0]) + ".QueryString()...))", true
 	case (e.name == "SendFile" && (n == 1 || n == 2)) || (e.name == "SendFiles" && n > 0):
 		// v2 sends a file in the multipart form that MultipartForm writes after it, and no
 		// other: v3 sends every file
@@ -918,6 +918,21 @@ func (tx *agentTx) file(args ...ast.Expr) string {
 		}
 	}
 	return f + ")"
+}
+
+// copied returns the text of a copy of the []byte e, which v2 copied as it took it and v3 keeps
+// as it is: the slice may be reused before the request is sent. A conversion or a literal makes a
+// slice of its own.
+func (tx *agentTx) copied(e ast.Expr) string {
+	switch v := e.(type) {
+	case *ast.CompositeLit:
+		return tx.m.src.text(e)
+	case *ast.CallExpr:
+		if arr, ok := v.Fun.(*ast.ArrayType); ok && arr.Len == nil {
+			return tx.m.src.text(e)
+		}
+	}
+	return "append([]byte(nil), " + tx.m.src.text(e) + "...)"
 }
 
 // operand returns the text of e as the operand of a selector.

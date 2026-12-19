@@ -185,7 +185,7 @@ func create(base, token string, payload []byte) (int, error) {
 	if token == "" {
 		req.SetHeader("X-Anonymous", "1")
 	}
-	req.SetRawBody(payload)
+	req.SetRawBody(append([]byte(nil), payload...))
 	var out order
 	if code, _, errs := func() (int, []byte, []error) {
 		resp, err := a.Send()
@@ -373,6 +373,17 @@ func files(url, path string) []error {
 	return errs
 }
 
+// v2 copied the form when it was given: the args may go back to their pool before the request
+func released(url string) []error {
+	args := fiber.AcquireArgs()
+	args.Set("name", "ada")
+	a := fiber.Post(url)
+	a.Form(args)
+	fiber.ReleaseArgs(args)
+	_, _, errs := a.Bytes()
+	return errs
+}
+
 // v2 sends no file without a multipart form after it
 func unsent(url, path string) []error {
 	a := fiber.Post(url)
@@ -408,7 +419,7 @@ func response() {
 	defer fasthttp.ReleaseArgs(args)
 	args.Set("name", "ada")
 	a := client.New().R().SetMethod("POST").SetURL(url)
-	a.SetHeader("Content-Type", "application/x-www-form-urlencoded").SetRawBody(args.QueryString())
+	a.SetHeader("Content-Type", "application/x-www-form-urlencoded").SetRawBody(append([]byte(nil), args.QueryString()...))
 `)
 	assert.Contains(t, content, `	a := client.New().R().SetMethod("POST").SetURL(url)
 	a.SetBoundary("myBoundary")
@@ -416,6 +427,10 @@ func response() {
 	a.AddFiles(client.AcquireFile(client.SetFilePath(path), client.SetFileFieldName("upload")))
 	a.AddFiles(client.AcquireFile(client.SetFilePath(path), client.SetFileFieldName("a")), client.AcquireFile(client.SetFilePath(path)))
 	_, _, errs := func() (int, []byte, []error) {
+`)
+	assert.Contains(t, content, `	a := client.New().R().SetMethod("POST").SetURL(url)
+	a.SetHeader("Content-Type", "application/x-www-form-urlencoded").SetRawBody(append([]byte(nil), args.QueryString()...))
+	fasthttp.ReleaseArgs(args)
 `)
 	assert.Contains(t, content, `func unsent(url, path string) []error {
 	// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)
