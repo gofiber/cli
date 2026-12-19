@@ -62,7 +62,7 @@ func migrateSessionCalls(content string, packageStores map[string]bool) string {
 	}
 	fiber := src.importName(renameFiberPath)
 	parents := src.parents()
-	needContext := false
+	needContext, requestContext := false, false
 
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
@@ -90,6 +90,7 @@ func migrateSessionCalls(content string, packageStores map[string]bool) string {
 				// the Ctx is a context that never ends: the one of the request carries the
 				// deadline of a timeout middleware
 				ctx += ".Context()"
+				requestContext = true
 			}
 			if len(call.Args) == 0 {
 				src.insertAt(call.Rparen, ctx)
@@ -103,6 +104,9 @@ func migrateSessionCalls(content string, packageStores map[string]bool) string {
 	out := src.apply()
 	if needContext && out != content {
 		out = addImport(out, "context")
+	}
+	if requestContext && out != content {
+		out = markContextMethods(out)
 	}
 	return out
 }
