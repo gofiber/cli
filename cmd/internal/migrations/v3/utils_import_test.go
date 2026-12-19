@@ -68,7 +68,7 @@ var (
 	_ = utils.EqualFold("A", "a")
 	_ = utils.ToString(b)
 	_ = []byte("a")
-	_ = string("b")
+	_ = utils.CopyString("b")
 	_ = strings.TrimSuffix("/api", "/") + "/"
 	_ = len(strings.TrimSuffix("/api", "/") + "/")
 	_ = utils.Timestamp()

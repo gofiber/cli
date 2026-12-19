@@ -31,8 +31,8 @@ var (
 //     generic Trim, TrimLeft, TrimRight and EqualFold of utils/v2, which also take the
 //     strings the helpers of the same names took in v2, with the same byte cutset.
 //   - GetString(b) is ToString(b), GetBytes(s) is []byte(s), ImmutableString(s) is
-//     string(s), and AddTrailingSlash(s), which v3 dropped, is strings.TrimSuffix(s, "/")
-//     followed by "/".
+//     CopyString(s), which copies the string as v2 did, and AddTrailingSlash(s), which v3
+//     dropped, is strings.TrimSuffix(s, "/") followed by "/".
 //   - The Timestamp variable is the Timestamp function, and an atomic load of it a call.
 //   - AssertEqual, which stopped the test with tb.Fatal, is require.Equal of testify.
 func MigrateUtilsImport(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
@@ -94,7 +94,9 @@ func migrateUtilsContent(content string) string {
 				src.replace(n.Fun, "[]byte")
 				return true
 			case len(n.Args) == 1 && isUtils(n.Fun, "ImmutableString"):
-				src.replace(n.Fun, "string")
+				// v2's ImmutableString copied the string, which may be one of the
+				// request's buffer
+				src.replace(n.Fun, utils+".CopyString")
 				return true
 			case len(n.Args) == 1 && isUtils(n.Fun, "AddTrailingSlash"):
 				paren := needsParens(parents[n], n)
