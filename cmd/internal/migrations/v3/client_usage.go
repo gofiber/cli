@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -102,9 +103,13 @@ const (
 // is, and so is any other code of the client of v2, with a note above it, and the files that
 // hold such notes are named.
 func MigrateClientUsage(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
+	uses, err := clientNameUses(cwd)
+	if err != nil {
+		return err
+	}
 	var noted []string
 	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
-		out, note := migrateClientContent(content)
+		out, note := migrateClientContent(content, uses.elsewhere(filepath.Dir(rel)))
 		if note {
 			noted = append(noted, rel)
 		}
@@ -135,15 +140,25 @@ type clientMigration struct {
 	formFiles map[any]*formFile
 	// clients are the Client variables of the file that can be clients of v3, by object
 	clients map[any]*clientVar
-	fiber   string
-	client  string // the name the client package gets in the file
+	// structs are the struct types the file declares at the level of the package, by name, and
+	// agentFields the fields of each that are of the type of the agent of v2
+	structs     map[string]*ast.TypeSpec
+	agentFields map[string]map[string]bool
+	// methods are the methods the file declares, by the name of their type and their own
+	methods map[string]map[string]*ast.FuncDecl
+	// imports are the names the file gives the packages it imports
+	imports map[string]bool
+	// elsewhere reports whether another file may use a name that the file declares
+	elsewhere func(string) bool
+	fiber     string
+	client    string // the name the client package gets in the file
 	// the imports that new code needs
 	needClient, needBase64, needTLS, needStrings, needJSON, needIO, needBytes bool
 }
 
-// migrateClientContent migrates the client code of content. It reports whether it left a
-// note for code it did not migrate.
-func migrateClientContent(content string) (string, bool) {
+// migrateClientContent migrates the client code of content, whose names another file may use as
+// elsewhere tells. It reports whether it left a note for code it did not migrate.
+func migrateClientContent(content string, elsewhere func(string) bool) (string, bool) {
 	if !clientHint.MatchString(content) {
 		return content, false
 	}
@@ -155,46 +170,64 @@ func migrateClientContent(content string) (string, bool) {
 	if fiber == "" {
 		return content, false
 	}
-	m := &clientMigration{src: src, parents: src.parents(), fiber: fiber, client: clientPackageName(src)}
+	m := &clientMigration{
+		src: src, parents: src.parents(), fiber: fiber, client: clientPackageName(src), elsewhere: elsewhere,
+	}
+	m.declarations()
 
 	m.formFiles = m.formFileVars()
 	m.clients = m.clientVars()
 	handled := map[*ast.CallExpr]bool{}
+	// The types of the agent of v2 follow the agents handed from holder to holder, once every
+	// one of them is migrated, and so do the clients of such agents.
+	typedVars, follow := m.typedAgentVars()
 	var typed []*agentTx
-	typedFailed := false
-	for _, av := range m.agentVars() {
+	var handedClients []pendingClient
+	for _, av := range append(m.agentVars(), typedVars...) {
 		// The first run learns what the agent is given, which the second one needs: v3
 		// overrides an Accept header for a JSON body, and v2 sent a Content-Type of its own
 		// with a body that had none.
 		probe := &agentTx{m: m, av: av, probing: true}
 		ok := probe.run()
+		handedOn := av.typed || probe.escaped
 		tx := &agentTx{
 			m: m, av: av, octetStream: probe.sawRawBody && !probe.sawContentType, multipart: probe.sawMultipart,
-			jsonRaw: probe.sawJSON && probe.sawAccept,
+			jsonRaw: probe.sawJSON && probe.sawAccept, partial: handedOn, reassigned: probe.reassigned,
 		}
 		migrated := ok && tx.run()
 		if av.creation != nil {
+			handled[av.creation] = true
 			if c := m.clientOf(av.creation); c != nil {
 				// the agents of a client go with it
+				if handedOn && migrated {
+					handedClients = append(handedClients, pendingClient{c: c, tx: tx})
+					continue
+				}
+				follow = follow && !handedOn
 				c.done(tx, migrated, false)
-				handled[av.creation] = true
 				continue
 			}
 		}
 		switch {
-		case migrated && (av.typed || tx.escaped):
-			// the types of the file follow such agents, once every one of them is migrated
+		case migrated && handedOn:
 			typed = append(typed, tx)
 		case migrated:
 			m.commitAgent(tx)
-		case av.typed || probe.escaped:
-			typedFailed = true
-		}
-		if av.creation != nil {
-			handled[av.creation] = true
+		case handedOn:
+			follow = false
 		}
 	}
-	if len(typed) > 0 && !typedFailed {
+	m.anonymousChains(handled)
+	for _, p := range handedClients {
+		handed := 0
+		for _, q := range handedClients {
+			if q.c == p.c {
+				handed++
+			}
+		}
+		follow = follow && !p.c.failed && p.c.migrated+handed == len(p.c.creations)
+	}
+	if follow {
 		for _, tx := range typed {
 			m.commitAgent(tx)
 		}
@@ -206,7 +239,9 @@ func migrateClientContent(content string) (string, bool) {
 			return true
 		})
 	}
-	m.anonymousChains(handled)
+	for _, p := range handedClients {
+		p.c.done(p.tx, follow, false)
+	}
 	// the clients whose every use and every agent are migrated
 	for _, c := range m.clients {
 		if c.failed || c.migrated != len(c.creations) {
@@ -288,6 +323,13 @@ type pendingTx struct {
 	chain bool
 }
 
+// pendingClient is the migration of an agent of a client that is handed on, which waits for the
+// types of the file.
+type pendingClient struct {
+	c  *clientVar
+	tx *agentTx
+}
+
 // done takes the migration of an agent that c made.
 func (c *clientVar) done(tx *agentTx, migrated, chain bool) {
 	if !migrated {
@@ -322,6 +364,10 @@ func (m *clientMigration) clientVars() map[any]*clientVar {
 				return true
 			}
 			id, value = n.Names[0], n.Values[0]
+			// a variable of the package that another file may use stays as it is
+			if _, global := m.parents[m.parents[n]].(*ast.File); global && m.elsewhere(id.Name) {
+				return true
+			}
 		default:
 			return true
 		}
@@ -616,11 +662,14 @@ type agentVar struct {
 	stmt     ast.Stmt
 	creation *ast.CallExpr // fiber.Get(url) or fiber.AcquireAgent(), or nil for a parameter
 	rhs      ast.Expr      // the creation, with the options called on it
-	// fieldUses are the uses of an agent that a field holds, in one function
-	fieldUses []ast.Expr
-	// typed is set for a parameter or a field of the type of the agent of v2: the types of
-	// the file follow it to v3
+	// exprUses are the uses of an agent that no variable holds: those of a field in one
+	// function, or the call of a function of the file that returns an agent
+	exprUses []ast.Expr
+	// typed is set for an agent that a holder of the type of the agent of v2 hands over: a
+	// parameter, a field, or a function that returns one. The types of the file follow it to v3
 	typed bool
+	// handedOn is set for an agent made in a literal of a struct, for its field
+	handedOn bool
 }
 
 // agentVars returns the variables of the file that are given an agent where they are
@@ -665,86 +714,6 @@ func (m *clientMigration) agentVars() []agentVar {
 		vars = append(vars, agentVar{ident: ident, stmt: stmt, creation: creation, rhs: rhs})
 		return true
 	})
-	return append(vars, m.typedAgentVars()...)
-}
-
-// typedAgentVars returns the agents of the parameters of the type of the agent of v2, and of the
-// fields of that type, one for each function and the variable whose field it is.
-func (m *clientMigration) typedAgentVars() []agentVar {
-	var vars []agentVar
-	fields := map[string]bool{}
-	ast.Inspect(m.src.file, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.FuncType:
-			if n.Params == nil {
-				return true
-			}
-			for _, p := range n.Params.List {
-				if m.isAgentType(p.Type) {
-					for _, name := range p.Names {
-						if name.Name != "_" && name.Obj != nil {
-							vars = append(vars, agentVar{ident: name, typed: true})
-						}
-					}
-				}
-			}
-		case *ast.StructType:
-			for _, f := range n.Fields.List {
-				if m.isAgentType(f.Type) {
-					for _, name := range f.Names {
-						fields[name.Name] = true
-					}
-				}
-			}
-		}
-		return true
-	})
-	if len(fields) == 0 {
-		return vars
-	}
-	for _, decl := range m.src.file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
-		}
-		type key struct {
-			obj   any
-			field string
-		}
-		byKey := map[key]*agentVar{}
-		var order []key
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok || !fields[sel.Sel.Name] {
-				return true
-			}
-			x, ok := sel.X.(*ast.Ident)
-			if !ok || x.Obj == nil {
-				return true
-			}
-			k := key{x.Obj, sel.Sel.Name}
-			av := byKey[k]
-			if av == nil {
-				av = &agentVar{typed: true}
-				byKey[k] = av
-				order = append(order, k)
-			}
-			// the field given an agent made here
-			if assign, ok := m.parents[sel].(*ast.AssignStmt); ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 &&
-				assign.Lhs[0] == sel && len(assign.Rhs) == 1 {
-				root, elems := m.flatten(assign.Rhs[0])
-				if creation, ok := root.(*ast.CallExpr); ok && m.isCreation(creation) && !hasResult(elems) && av.creation == nil {
-					av.creation, av.rhs, av.stmt = creation, assign.Rhs[0], assign
-					return false
-				}
-			}
-			av.fieldUses = append(av.fieldUses, sel)
-			return false
-		})
-		for _, k := range order {
-			vars = append(vars, *byKey[k])
-		}
-	}
 	return vars
 }
 
@@ -849,6 +818,8 @@ type agentTx struct {
 	edits []textEdit
 	// fileVars are the FormFile variables whose files the agent sends
 	fileVars []any
+	// deferred are the options whose effect the migration puts where the request is sent
+	deferred []*deferredOpt
 	url      string // the URL last given to the request, for QueryString
 	// method is the method of the request, as far as the migration can tell, "?" when it cannot
 	method string
@@ -878,6 +849,11 @@ type agentTx struct {
 	needJSON, needIO bool
 	// escaped is set when the agent is handed on: returned, given to a function or a field
 	escaped bool
+	// partial is set for an agent handed from holder to holder: what it is given here is not all
+	// it is given, so it takes only the options that act where they are written
+	partial bool
+	// reassigned is set for a field given another agent in the function
+	reassigned bool
 	// fromClient is set for an agent made by a Client variable: its request is one of the
 	// client, which takes no setting of the client
 	fromClient bool
@@ -924,21 +900,29 @@ func (tx *agentTx) deleteStmt(stmt ast.Stmt) {
 	tx.replace(stmt, "")
 }
 
-// run migrates the agent and reports whether every use of it was understood.
+// run migrates the agent and reports whether every use of it was understood. The first run goes
+// through every use, to learn where the agent is handed on.
 func (tx *agentTx) run() bool {
-	if tx.av.creation != nil && !tx.creation() {
-		return false
-	}
-	uses := tx.av.fieldUses
+	tx.escaped = tx.av.handedOn
+	ok := tx.av.creation == nil || tx.creation()
+	uses := tx.av.exprUses
 	if tx.av.ident != nil {
 		for _, u := range tx.uses(tx.av.ident) {
 			uses = append(uses, u)
 		}
 	}
 	for _, u := range uses {
-		if !tx.use(u) {
+		if !ok && !tx.probing {
 			return false
 		}
+		ok = tx.use(u) && ok
+	}
+	// an option applied where the request is sent needs a send of its own
+	for _, d := range tx.deferred {
+		ok = ok && d.sent
+	}
+	if !ok {
+		return false
 	}
 	// an agent made elsewhere, or handed on, sends its request where it is
 	if tx.av.creation == nil || tx.escaped {
@@ -1033,25 +1017,22 @@ func (tx *agentTx) use(u ast.Expr) bool {
 				return true
 			}
 		}
-		// the agent handed on: returned, given to a function, to a field or to a variable, whose
-		// types follow it to v3
-		switch p := parent.(type) {
-		case *ast.ReturnStmt:
+		// the agent handed on to a holder of the file of its type, which the types follow to v3:
+		// returned, given to a function or to a field
+		if m.handedTo(parent, top) {
 			tx.escaped = true
 			return true
-		case *ast.CallExpr:
-			if slices.Contains(p.Args, top) {
-				tx.escaped = true
-				return true
-			}
+		}
+		switch p := parent.(type) {
 		case *ast.AssignStmt:
-			if p.Tok == token.ASSIGN && len(p.Lhs) == 1 && len(p.Rhs) == 1 && p.Rhs[0] == top {
-				tx.escaped = true
+			// a field given another agent, which it holds from then on
+			if _, isField := top.(*ast.SelectorExpr); isField && p.Tok == token.ASSIGN && len(p.Lhs) == 1 && len(p.Rhs) == 1 && p.Lhs[0] == top {
+				tx.reassigned = true
 				return true
 			}
-		case *ast.KeyValueExpr:
-			if p.Value == top {
-				tx.escaped = true
+		case *ast.BinaryExpr:
+			// compared with nil
+			if (p.Op == token.EQL || p.Op == token.NEQ) && (isNilIdent(p.X) || isNilIdent(p.Y)) {
 				return true
 			}
 		}
@@ -1154,6 +1135,9 @@ func (tx *agentTx) statement(base string, elems []chainElem, top ast.Expr, paren
 func (tx *agentTx) multipartFields(base string, args, top ast.Expr) bool {
 	tx.sawMultipart = true
 	if !tx.probing && tx.multipartDone {
+		return false
+	}
+	if !tx.probing && tx.partial && tx.files == 0 {
 		return false
 	}
 	if !tx.probing && tx.files == 0 {
@@ -1271,6 +1255,14 @@ func (tx *agentTx) result(base string, elems []chainElem, top ast.Expr) bool {
 	req, ok := tx.chain(base, elems[:len(elems)-1])
 	if !ok || strings.Contains(req, ".Client()") || tx.keep != "" {
 		return false
+	}
+	// what the options applied here were given is read as the request is sent: it must be what
+	// they had, for the agent they were given to
+	for _, d := range tx.deferred {
+		if tx.reassigned || !tx.m.sentWith(d, tx.cur) {
+			return false
+		}
+		d.sent = true
 	}
 	if tx.stream != "" {
 		tx.note(streamNote)
@@ -1452,6 +1444,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 			}
 			tx.rawJSON = text(0)
 			tx.marshal = tx.jsonEncoder
+			tx.atTheSend(args[0])
 			ctype := `"application/json"`
 			if n == 2 {
 				ctype = text(1)
@@ -1467,10 +1460,16 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 	case (e.name == "Body" || e.name == "SetBody") && n == 1:
 		tx.sawRawBody = true
 		tx.sawBody = true
+		if tx.octetStreamElsewhere() {
+			return 0, "", false
+		}
 		return levelRequest, ".SetRawBody(" + tx.copied(args[0]) + ")" + tx.octetStreamHeader(), true
 	case (e.name == "BodyString" || e.name == "SetBodyString") && n == 1:
 		tx.sawRawBody = true
 		tx.sawBody = true
+		if tx.octetStreamElsewhere() {
+			return 0, "", false
+		}
 		return levelRequest, ".SetRawBody([]byte(" + text(0) + "))" + tx.octetStreamHeader(), true
 	case e.name == "Form" && n == 1:
 		// v2 sent the form as a raw body of the form type
@@ -1483,8 +1482,11 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		return levelRequest, form + ".SetRawBody(append([]byte(nil), " + tx.operand(args[0]) + ".QueryString()...))", true
 	case (e.name == "SendFile" && (n == 1 || n == 2)) || (e.name == "SendFiles" && n > 0):
 		// v2 sends a file in the multipart form that MultipartForm writes after it, and no
-		// other: v3 sends every file
+		// other: v3 sends every file. Of an agent handed on, that form may be written elsewhere.
 		if !tx.probing && (!tx.multipart || tx.multipartDone) {
+			if tx.partial {
+				return 0, "", false
+			}
 			argTexts := make([]string, 0, n)
 			for i := range args {
 				argTexts = append(argTexts, text(i))
@@ -1510,7 +1512,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 			return 0, "", false
 		}
 		tx.sawMultipart = true
-		if !tx.probing && tx.multipartDone {
+		if !tx.probing && (tx.multipartDone || (tx.partial && tx.files == 0)) {
 			return 0, "", false
 		}
 		if !tx.probing && tx.files == 0 {
@@ -1520,7 +1522,7 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		return levelRequest, "", true
 	case e.name == "Boundary" && n == 1:
 		// v2 writes a multipart form with the boundary it has then
-		if !tx.probing && tx.multipartDone {
+		if !tx.probing && (tx.multipartDone || (tx.partial && !tx.multipart)) {
 			return 0, "", false
 		}
 		return levelRequest, ".SetBoundary(" + text(0) + ")", true
@@ -1581,20 +1583,29 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		tx.keep = "_ = " + text(0)
 		return levelRequest, "", true
 	case e.name == "SetResponse" && n == 1:
+		if tx.response != "" {
+			return 0, "", false
+		}
 		tx.response = text(0)
+		tx.atTheSend(args[0])
 		return levelRequest, "", true
 	case e.name == "BodyStream" && n == 2:
 		if tx.stream != "" || tx.rawJSON != "" {
 			return 0, "", false
 		}
 		tx.stream = text(0)
+		tx.atTheSend(args[0])
 		tx.sawRawBody, tx.sawBody = true, true
+		if tx.octetStreamElsewhere() {
+			return 0, "", false
+		}
 		return levelRequest, tx.octetStreamHeader(), true
 	case e.name == "FileData" && n > 0:
 		files := make([]string, 0, n)
+		// as SendFile: v2 sends a FormFile in the multipart form written after it, and no other
 		for _, arg := range args {
 			id, ok := arg.(*ast.Ident)
-			if !ok || id.Obj == nil || tx.m.formFiles[id.Obj] == nil || (!tx.probing && tx.multipartDone) {
+			if !ok || id.Obj == nil || tx.m.formFiles[id.Obj] == nil || (!tx.probing && (!tx.multipart || tx.multipartDone)) {
 				return 0, "", false
 			}
 			files = append(files, id.Name)
@@ -1756,6 +1767,18 @@ func (tx *agentTx) header(setter string, key ast.Expr, value string) string {
 		}
 	}
 	return "." + setter + "(" + tx.m.src.text(key) + ", " + value + ")"
+}
+
+// octetStreamElsewhere reports whether the Content-Type v2 sent with a body that set none may
+// have been set where the migration cannot see it: the agent is handed on.
+func (tx *agentTx) octetStreamElsewhere() bool {
+	return !tx.probing && tx.partial && tx.octetStream
+}
+
+// atTheSend records an option of v2 whose effect the migration puts where the request is sent,
+// which reads value there.
+func (tx *agentTx) atTheSend(value ast.Expr) {
+	tx.deferred = append(tx.deferred, &deferredOpt{stmt: tx.cur, value: value})
 }
 
 // octetStreamHeader returns the setter of the Content-Type v2 sent with a body that set

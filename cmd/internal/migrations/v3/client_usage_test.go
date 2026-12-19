@@ -831,6 +831,405 @@ func (u *Upstream) Fetch(path string) []error {
 	assert.Equal(t, content, readFile(t, file))
 }
 
+// An option that v3 applies as the request is sent, a JSON body of its own, a stream, a response
+// or a file, needs the send in its block: an agent handed on, or sent elsewhere, keeps its note.
+func Test_MigrateClientUsage_OptionsAtTheSend(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newAgent(u string, v any) *fiber.Agent {
+	a := fiber.Post(u)
+	a.JSON(v, "application/vnd.api+json")
+	return a
+}
+
+func send(a *fiber.Agent) []error {
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func maybe(u string, v any) []error {
+	a := fiber.Post(u)
+	if v != nil {
+		a.JSON(v, "application/vnd.api+json")
+	}
+	_, _, errs := a.Bytes()
+	return errs
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	note := "// TODO: migrate this use of the client of v2 to the client package by hand (see \"Client package\" in the v3 migration guide)\n"
+	assert.Contains(t, content, "func newAgent(u string, v any) *fiber.Agent {\n\t"+note+"\ta := fiber.Post(u)\n")
+	assert.Contains(t, content, "func maybe(u string, v any) []error {\n\t"+note+"\ta := fiber.Post(u)\n")
+	assert.NotContains(t, content, "client.Request")
+	assert.NotContains(t, content, "SetHeader(")
+}
+
+// What an option applied at the send was given must still be what it had there, and an agent
+// handed on may be given its multipart form, or its Content-Type, where the migration cannot see.
+// A FormFile that no multipart form writes was never sent.
+func Test_MigrateClientUsage_OptionsOfAgentsHandedOn(t *testing.T) {
+	t.Parallel()
+
+	head := "package main\n\nimport (\n\t\"bytes\"\n\n\t\"github.com/gofiber/fiber/v3\"\n\t\"github.com/valyala/fasthttp\"\n)\n\nvar _ = bytes.NewReader\nvar _ *fasthttp.Response\n\n"
+	cases := map[string]string{
+		"changed": `type payload struct{ ID int }
+
+func changed(u string, p *payload) []error {
+	a := fiber.Post(u)
+	a.JSON(p, "application/vnd.api+json")
+	p.ID = 2
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+		"respond": `func respond(u string, resp *fasthttp.Response) *fiber.Agent {
+	a := fiber.Get(u)
+	a.SetResponse(resp)
+	return a
+}
+`,
+		"stream": `func stream(u string, b []byte) *fiber.Agent {
+	a := fiber.Post(u)
+	a.ContentType("text/plain")
+	a.BodyStream(bytes.NewReader(b), len(b))
+	return a
+}
+`,
+		"upload": `func upload(u, path string) *fiber.Agent {
+	a := fiber.Post(u)
+	a.SendFile(path)
+	return a
+}
+`,
+		"finish": `func finish(u string) []error {
+	a := fiber.Post(u)
+	return send(a)
+}
+
+func send(a *fiber.Agent) []error {
+	a.MultipartForm(nil)
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+		"fields": `func fields(u string, args *fasthttp.Args) []error {
+	a := fiber.Post(u)
+	return send(a, args)
+}
+
+func send(a *fiber.Agent, args *fasthttp.Args) []error {
+	a.MultipartForm(args)
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+		"boundary": `func boundary(u string) *fiber.Agent {
+	a := fiber.Post(u)
+	a.Boundary("b")
+	return a
+}
+`,
+		"raw": `func raw(u string, b []byte) *fiber.Agent {
+	a := fiber.Post(u)
+	a.Body(b)
+	return a
+}
+`,
+		"formfile": `func formFile(u string) []error {
+	ff := fiber.AcquireFormFile()
+	defer fiber.ReleaseFormFile(ff)
+	ff.Content = []byte("x")
+	a := fiber.Post(u)
+	a.FileData(ff)
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+	}
+	dir := t.TempDir()
+	files := map[string]string{}
+	for name, body := range cases {
+		files[name+"/main.go"] = head + body
+	}
+	writeFiles(t, dir, files)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	note := "\t// TODO: migrate this use of the client of v2 to the client package by hand (see \"Client package\" in the v3 migration guide)\n"
+	for name := range cases {
+		content := readFile(t, filepath.Join(dir, name, "main.go"))
+		assert.Contains(t, content, note+"\ta := fiber.", name)
+		for _, s := range []string{"client.", "SetRawBody", "AddFiles", "CopyTo", "io.ReadAll", "SetHeader("} {
+			assert.NotContains(t, content, s, name)
+		}
+	}
+}
+
+// The types of the file follow agents that holders the migration follows hand over: a variable
+// that a function of the file returns one to, a field of a struct of the file, given in a literal
+// or by assignment, and a parameter of a method of the file. An agent given anywhere else, or a
+// method taken as a value, keeps the types as they are, and so does a function that another
+// package may call.
+func Test_MigrateClientUsage_HoldersOfAgents(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"follow/main.go": `package follow
+
+import "github.com/gofiber/fiber/v3"
+
+type svc struct {
+	base  string
+	agent *fiber.Agent
+}
+
+type other struct{ agent string }
+
+func newSvc(base string) *svc {
+	return &svc{base: base, agent: fiber.Get(base)}
+}
+
+func (s *svc) send(a *fiber.Agent) []error {
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func (s *svc) fetch() []error {
+	return s.send(s.agent)
+}
+
+func pair(u string) (*fiber.Agent, error) {
+	a := fiber.Get(u)
+	return a, nil
+}
+
+func run(u string) []error {
+	o := other{}
+	o.agent = "x"
+	a, err := pair(u)
+	if err != nil {
+		return nil
+	}
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+		"block/main.go": `package block
+
+import (
+	"log"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func send(a *fiber.Agent) []error {
+	log.Println(a)
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+		"method/main.go": `package method
+
+import "github.com/gofiber/fiber/v3"
+
+type svc struct{}
+
+func (s *svc) send(a *fiber.Agent) []error {
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func run(s *svc, u string) []error {
+	f := s.send
+	return f(nil)
+}
+`,
+		"lib/lib.go": `package lib
+
+import "github.com/gofiber/fiber/v3"
+
+func NewAgent(u string) *fiber.Agent {
+	a := fiber.Get(u)
+	return a
+}
+`,
+		"app/main.go": `package app
+
+import "example.com/m/lib"
+
+func run(u string) []error {
+	_, _, errs := lib.NewAgent(u).Bytes()
+	return errs
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	follow := readFile(t, filepath.Join(dir, "follow", "main.go"))
+	assert.Contains(t, follow, "\tagent *client.Request\n")
+	assert.Contains(t, follow, "return &svc{base: base, agent: client.New().R().SetMethod(\"GET\").SetURL(base)}")
+	assert.Contains(t, follow, "func (s *svc) send(a *client.Request) []error {")
+	assert.Contains(t, follow, "\treturn s.send(s.agent)\n")
+	assert.Contains(t, follow, "func pair(u string) (*client.Request, error) {")
+	assert.Contains(t, follow, "\to.agent = \"x\"\n\ta, err := pair(u)\n")
+	assert.Equal(t, 2, strings.Count(follow, "resp, err := a.Send()"))
+	assert.NotContains(t, follow, "TODO")
+	assert.NotContains(t, follow, "fiber.")
+
+	for _, f := range []string{"block/main.go", "method/main.go", "lib/lib.go"} {
+		content := readFile(t, filepath.Join(dir, f))
+		assert.Contains(t, content, "*fiber.Agent", f)
+		assert.NotContains(t, content, "client.Request", f)
+		assert.Contains(t, content, "TODO: migrate", f)
+	}
+}
+
+// An agent of a Client that is handed on goes with the types of the file: when they stay, the
+// client stays too.
+func Test_MigrateClientUsage_ClientAgentsHandedOn(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"log"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+var shared = &fiber.Client{UserAgent: "x"}
+
+func newAgent(u string) *fiber.Agent {
+	a := shared.Get(u)
+	return a
+}
+
+func send(a *fiber.Agent) []error {
+	log.Println(a)
+	_, _, errs := a.Bytes()
+	return errs
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "var shared = &fiber.Client{UserAgent: \"x\"}")
+	assert.Contains(t, content, "\ta := shared.Get(u)\n")
+	assert.NotContains(t, content, "client.")
+}
+
+// The types of the file follow its agents only when every value of those types is migrated: a
+// variable given an agent by a function of the file is one, and a function, a field or a variable
+// that another file of the package uses keeps the types as they are.
+func Test_MigrateClientUsage_AgentTypesAndOtherHolders(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"local/main.go": `package local
+
+import "github.com/gofiber/fiber/v3"
+
+func newAgent(u string) *fiber.Agent {
+	a := fiber.Get(u)
+	return a
+}
+
+func run(u string) []error {
+	a := newAgent(u)
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+		"shared/a.go": `package shared
+
+import "github.com/gofiber/fiber/v3"
+
+func newAgent(u string) *fiber.Agent {
+	a := fiber.Get(u)
+	return a
+}
+
+var client = &fiber.Client{UserAgent: "x"}
+`,
+		"shared/b.go": `package shared
+
+func use(u string) []error {
+	_, _, errs := newAgent(u).Bytes()
+	_, _, errs2 := client.Get(u).Bytes()
+	return append(errs, errs2...)
+}
+`,
+		"nested/main.go": `package nested
+
+import "github.com/gofiber/fiber/v3"
+
+type inner struct{ agent *fiber.Agent }
+
+type outer struct{ in inner }
+
+func (o *outer) fetch(u string) []error {
+	o.in.agent = fiber.Get(u)
+	_, _, errs := o.in.agent.Bytes()
+	return errs
+}
+`,
+		"pkgvar/main.go": `package pkgvar
+
+import "github.com/gofiber/fiber/v3"
+
+var pending *fiber.Agent
+
+func send(a *fiber.Agent) []error {
+	_, _, errs := a.Bytes()
+	return errs
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	local := readFile(t, filepath.Join(dir, "local", "main.go"))
+	assert.Contains(t, local, "func newAgent(u string) *client.Request {\n\ta := client.New().R().SetMethod(\"GET\").SetURL(u)\n\treturn a\n}\n")
+	assert.Contains(t, local, "\ta := newAgent(u)\n\t_, _, errs := func() (int, []byte, []error) {\n\t\tresp, err := a.Send()\n")
+	assert.NotContains(t, local, "TODO")
+
+	shared := readFile(t, filepath.Join(dir, "shared", "a.go"))
+	assert.Contains(t, shared, "*fiber.Agent")
+	assert.Contains(t, shared, "&fiber.Client{")
+	assert.Equal(t, `package shared
+
+func use(u string) []error {
+	_, _, errs := newAgent(u).Bytes()
+	_, _, errs2 := client.Get(u).Bytes()
+	return append(errs, errs2...)
+}
+`, readFile(t, filepath.Join(dir, "shared", "b.go")))
+
+	for _, f := range []string{"nested/main.go", "pkgvar/main.go"} {
+		content := readFile(t, filepath.Join(dir, f))
+		assert.Contains(t, content, "*fiber.Agent", f)
+		assert.NotContains(t, content, "client.Request", f)
+	}
+}
+
 // A Client of v2, made of fields or acquired from its pool, is a client of v3 with setters, and
 // the agents it makes are its requests.
 func Test_MigrateClientUsage_Clients(t *testing.T) {
