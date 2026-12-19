@@ -198,3 +198,98 @@ func TestOther(t *testing.T) {
 	assert.Contains(t, content, "\t_, _ = app.Test(httptest.NewRequest(\"GET\", \"/\", nil), f.TestConfig{Timeout: 0, FailOnTimeout: false})\n")
 	assert.NotContains(t, content, "\t\"github.com/gofiber/fiber/v3\"\n")
 }
+
+// In a package that does not import Fiber, only a Test of an app that the project's
+// packages of Fiber give, by a function, a method, a variable or a field, takes a
+// TestConfig: another type may have a method Test of its own.
+func Test_MigrateAppTestConfig_OtherPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"server/server.go": `package server
+
+import "github.com/gofiber/fiber/v3"
+
+type Server struct {
+	App *fiber.App
+}
+
+var Default = fiber.New()
+
+func New() *fiber.App { return fiber.New() }
+
+func NewWithErr() (*fiber.App, error) { return fiber.New(), nil }
+
+func NewServer() *Server { return &Server{App: fiber.New()} }
+`,
+		"tests/api_test.go": `package tests
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"example.com/app/server"
+)
+
+type runner struct{}
+
+func (runner) Test(*http.Request, int) (int, error) { return 0, nil }
+
+func newRunner() runner { return runner{} }
+
+func TestAPI(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	app := server.New()
+	_, _ = app.Test(req, 500)
+	other, _ := server.NewWithErr()
+	_, _ = other.Test(req, 500)
+	_, _ = server.New().Test(req, 500)
+	srv := server.NewServer()
+	_, _ = srv.App.Test(req, 500)
+	_, _ = server.Default.Test(req, 500)
+	run := newRunner()
+	_, _ = run.Test(req, 500)
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateAppTestConfig(newCmd(&buf), dir, nil, nil))
+
+	cfg := "fiber.TestConfig{Timeout: time.Duration(500) * time.Millisecond, FailOnTimeout: true}"
+	assert.Equal(t, `package tests
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"example.com/app/server"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+type runner struct{}
+
+func (runner) Test(*http.Request, int) (int, error) { return 0, nil }
+
+func newRunner() runner { return runner{} }
+
+func TestAPI(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	app := server.New()
+	_, _ = app.Test(req, `+cfg+`)
+	other, _ := server.NewWithErr()
+	_, _ = other.Test(req, `+cfg+`)
+	_, _ = server.New().Test(req, `+cfg+`)
+	srv := server.NewServer()
+	_, _ = srv.App.Test(req, `+cfg+`)
+	_, _ = server.Default.Test(req, `+cfg+`)
+	run := newRunner()
+	_, _ = run.Test(req, 500)
+}
+`, readFile(t, filepath.Join(dir, "tests", "api_test.go")))
+}
