@@ -2,6 +2,7 @@ package v3
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -13,7 +14,15 @@ import (
 func MigrateMount(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	replacer := strings.NewReplacer(".Mount(", ".Use(")
 
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+	dirs, err := fiberPackages(cwd)
+	if err != nil {
+		return err
+	}
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		// another type may have a method Mount too
+		if !dirs[filepath.Dir(rel)] {
+			return content
+		}
 		return replacer.Replace(content)
 	})
 	if err != nil {

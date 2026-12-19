@@ -108,6 +108,12 @@ func DrainSkippedFiles(root string) []SkippedFile {
 // as it was, the walk goes on with the other files, and DrainSkippedFiles names
 // the file.
 func ChangeFileContent(cwd string, processorFn FileProcessor) (bool, error) {
+	return ChangeFileContentWithPath(cwd, func(_, content string) string { return processorFn(content) })
+}
+
+// ChangeFileContentWithPath is ChangeFileContent for a processor that also needs to know
+// which file it is given: the path of the file relative to cwd.
+func ChangeFileContentWithPath(cwd string, processorFn func(rel, content string) string) (bool, error) {
 	changed := false
 	err := filepath.Walk(cwd, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -143,7 +149,7 @@ func ChangeFileContent(cwd string, processorFn FileProcessor) (bool, error) {
 			return fmt.Errorf("read file %s: %w", path, err)
 		}
 
-		processed := processorFn(string(fileContent))
+		processed := processorFn(rel, string(fileContent))
 		if processed != string(fileContent) {
 			fixed, err := imports.Process(path, []byte(processed), nil)
 			if err != nil {
@@ -164,6 +170,38 @@ func ChangeFileContent(cwd string, processorFn FileProcessor) (bool, error) {
 	}
 
 	return changed, nil
+}
+
+// ReadGoFiles calls fn with the path relative to cwd and the content of every Go file
+// under cwd outside a vendor directory, whatever the include and exclude filters say: the
+// filters choose the files a migration changes, and a step that learns what the project
+// holds reads the files they leave out too.
+func ReadGoFiles(cwd string, fn func(rel, content string)) error {
+	err := filepath.Walk(cwd, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() && info.Name() == vendorDir {
+			return filepath.SkipDir
+		}
+		if info.IsDir() || !strings.HasSuffix(info.Name(), ".go") {
+			return nil
+		}
+		rel, err := filepath.Rel(cwd, path)
+		if err != nil {
+			rel = path
+		}
+		content, err := os.ReadFile(path) // #nosec G304
+		if err != nil {
+			return fmt.Errorf("read file %s: %w", path, err)
+		}
+		fn(rel, string(content))
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("error while traversing the directory tree: %w", err)
+	}
+	return nil
 }
 
 func matchPatternList(name string, patterns []string) bool {

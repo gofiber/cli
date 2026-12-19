@@ -3,6 +3,7 @@ package v3_test
 import (
 	"bytes"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -145,4 +146,34 @@ func handler(c *fiber.Ctx) error {
 	require.NoError(t, v3.MigrateGenericHelpers(newCmd(&second), dir, nil, nil))
 	assert.Equal(t, migrated, readFile(t, file))
 	assert.Empty(t, second.String())
+}
+
+// The helpers of v3 are functions of Fiber, named by the name the file gives Fiber.
+func Test_MigrateGenericHelpers_ImportName(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package handlers
+
+import f "github.com/gofiber/fiber/v3"
+
+func handler(req f.Ctx) error {
+	q := req.QueryInt("q", 1)
+	ok := req.QueryBool("ok")
+	n, err := req.ParamsInt("n", 2)
+	_, _, _, _ = q, ok, n, err
+	return nil
+}
+`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateGenericHelpers(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `q := f.Query[int](req, "q", 1)`)
+	assert.Contains(t, content, `ok := f.Query[bool](req, "ok")`)
+	assert.Contains(t, content, `n, err := f.Params[int](req, "n", 2), error(nil)`)
+	assert.NotContains(t, content, "fiber.")
+	assert.Equal(t, 1, strings.Count(content, "github.com/gofiber/fiber/v3"), "a second import of Fiber")
 }

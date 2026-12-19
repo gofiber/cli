@@ -2,10 +2,12 @@ package migrations
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
@@ -14,7 +16,9 @@ import (
 )
 
 var (
-	pkgRegex         = regexp.MustCompile(`(?m)^(\s*(?:require\s+)?)(github\.com/gofiber/fiber/)(v\d+)(\s+)(v[\w.-]+)$`)
+	// pkgRegex matches the requirement of Fiber, with a comment such as
+	// "// indirect" behind it and in a go.mod written with CRLF line endings.
+	pkgRegex         = regexp.MustCompile(`(?m)^(\s*(?:require\s+)?)(github\.com/gofiber/fiber/)(v\d+)(\s+)(v[\w.+-]+)([ \t]*(?://[^\r\n]*)?)(\r?)$`)
 	fiberImportRegex = regexp.MustCompile(`(^|")github\.com/gofiber/fiber/v\d+`)
 )
 
@@ -27,25 +31,31 @@ func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) er
 		return fmt.Errorf("failed to migrate Go packages: %w", err)
 	}
 
-	// get go.mod file
-	modFile := filepath.Join(cwd, "go.mod")
-	fileContent, err := os.ReadFile(modFile) // #nosec G304 -- reading module file
+	// Every module of the project that requires Fiber moves to the target, the
+	// ones nested in it too: their imports were rewritten above.
+	modFiles, err := goModFiles(cwd)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", modFile, err)
+		return err
 	}
-
-	// replace old version with new version in go.mod file
-	fileContentStr := pkgRegex.ReplaceAllString(
-		string(fileContent),
-		"${1}${2}v"+strconv.FormatUint(target.Major(), 10)+"${4}v"+target.String(),
-	)
-
-	if fileContentStr != string(fileContent) {
-		// update go.mod file
-		if err := os.WriteFile(modFile, []byte(fileContentStr), 0o600); err != nil {
-			return fmt.Errorf("write %s: %w", modFile, err)
+	for _, modFile := range modFiles {
+		fileContent, err := os.ReadFile(modFile) // #nosec G304 -- reading module file
+		if err != nil {
+			return fmt.Errorf("read %s: %w", modFile, err)
 		}
-		changed = true
+
+		// replace old version with new version in the requirements of the go.mod file
+		fileContentStr := replaceRequirements(
+			string(fileContent),
+			"${1}${2}v"+strconv.FormatUint(target.Major(), 10)+"${4}v"+target.String()+"${6}${7}",
+		)
+
+		if fileContentStr != string(fileContent) {
+			// update go.mod file
+			if err := os.WriteFile(modFile, []byte(fileContentStr), 0o600); err != nil {
+				return fmt.Errorf("write %s: %w", modFile, err)
+			}
+			changed = true
+		}
 	}
 
 	if !changed {
@@ -55,4 +65,57 @@ func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) er
 	cmd.Println("Migrating Go packages")
 
 	return nil
+}
+
+// replaceRequirements replaces the requirement of Fiber with repl, in a require directive or an
+// entry of a require block of goMod. An exclude, a replace or a retract of Fiber stays as it is.
+func replaceRequirements(goMod, repl string) string {
+	lines := strings.SplitAfter(goMod, "\n")
+	block := ""
+	for i, line := range lines {
+		code := strings.TrimSpace(line)
+		if j := strings.Index(code, "//"); j >= 0 {
+			code = strings.TrimSpace(code[:j])
+		}
+		fields := strings.Fields(code)
+		switch {
+		case block != "":
+			if code == ")" {
+				block = ""
+			} else if block == "require" {
+				lines[i] = pkgRegex.ReplaceAllString(line, repl)
+			}
+		case len(fields) == 2 && fields[1] == "(":
+			block = fields[0]
+		case len(fields) > 0 && fields[0] == "require":
+			lines[i] = pkgRegex.ReplaceAllString(line, repl)
+		}
+	}
+	return strings.Join(lines, "")
+}
+
+// goModFiles returns the go.mod of the project in cwd, which has to exist, followed
+// by those of the modules nested in it. Vendor directories are skipped.
+func goModFiles(cwd string) ([]string, error) {
+	root := filepath.Join(cwd, "go.mod")
+	if _, err := os.Stat(root); err != nil {
+		return nil, fmt.Errorf("read %s: %w", root, err)
+	}
+	files := []string{root}
+	err := filepath.WalkDir(cwd, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && d.Name() == "vendor" {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && d.Name() == "go.mod" && path != root {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk %s: %w", cwd, err)
+	}
+	return files, nil
 }

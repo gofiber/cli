@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -32,9 +33,15 @@ const releaseComment = "// Important: Manual cleanup required"
 // including support for custom import aliases. It does not currently track stores
 // that are passed via parameters, returned from functions, or stored in structs.
 func MigrateSessionRelease(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		// Quick check: does file import session package?
-		if !strings.Contains(content, "middleware/session") {
+	stores, err := packageSessionStores(cwd)
+	if err != nil {
+		return err
+	}
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		// Quick check: does the file import the session package, or use a store that
+		// another file of its package declares?
+		packageStores := stores[filePackageKey(rel, content)]
+		if !strings.Contains(content, "middleware/session") && len(packageStores) == 0 {
 			return content
 		}
 
@@ -44,7 +51,7 @@ func MigrateSessionRelease(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		}
 
 		// Use type-based approach to find Store.Get() calls
-		result, err := addReleaseCallsWithTypes(content, cwd)
+		result, err := addReleaseCallsWithTypes(content, packageStores)
 		if err != nil {
 			// Fallback: return original content if type checking fails
 			return content
@@ -72,14 +79,14 @@ type releasePoint struct {
 }
 
 // addReleaseCallsWithTypes adds defer Release() statements for Store.Get() calls
-func addReleaseCallsWithTypes(content, _ string) (string, error) {
+func addReleaseCallsWithTypes(content string, packageStores map[string]bool) (string, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "temp.go", content, parser.ParseComments)
 	if err != nil {
 		return "", fmt.Errorf("parse file: %w", err)
 	}
 
-	points := findReleasePoints(file, fset, content)
+	points := findReleasePoints(file, fset, content, packageStores)
 	if len(points) == 0 {
 		return content, nil
 	}
@@ -88,7 +95,7 @@ func addReleaseCallsWithTypes(content, _ string) (string, error) {
 }
 
 // findReleasePoints analyzes the AST to find Store.Get() calls
-func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releasePoint {
+func findReleasePoints(file *ast.File, fset *token.FileSet, src string, packageStores map[string]bool) []releasePoint {
 	var points []releasePoint
 
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -112,7 +119,7 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 		}
 
 		methodName := sel.Sel.Name
-		if methodName != "Get" && methodName != "GetByID" {
+		if methodName != funcGet && methodName != "GetByID" {
 			return true
 		}
 
@@ -121,7 +128,8 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 			return true
 		}
 
-		if !isSessionStoreInFunction(src, ident.Name, fset, assign) {
+		if !isSessionStoreInFunction(src, ident.Name, fset, assign) && !isPackageSessionStore(file, ident) &&
+			!isPackageStore(ident, packageStores) {
 			return true
 		}
 
@@ -425,4 +433,23 @@ func findErrorBlockEndFallback(lines []string, startIdx int) int {
 		}
 	}
 	return -1
+}
+
+// isPackageSessionStore reports whether ident is a store that the file declares, at the
+// level of its package or elsewhere, as made by the NewStore of the session middleware.
+func isPackageSessionStore(file *ast.File, ident *ast.Ident) bool {
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || !sessionPath.MatchString(path) {
+			continue
+		}
+		name := mwSession
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		if isSessionStore(ident, name) {
+			return true
+		}
+	}
+	return false
 }

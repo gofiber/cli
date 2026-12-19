@@ -2,6 +2,11 @@ package v3
 
 import (
 	"fmt"
+	"go/ast"
+	"go/token"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -10,25 +15,31 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+var timePath = regexp.MustCompile(`^time$`)
+
+// MigrateAppTestConfig turns the timeout in milliseconds that app.Test took in v2 into the
+// fiber.TestConfig it takes in v3. A timeout of -1, which v2 read as none, is a TestConfig
+// without one; any other keeps failing the test when the app answers too late, as v2 did.
 func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		return replaceCall(content, ".Test", func(call string, args []string) string {
-			if len(args) != 2 {
-				return call
-			}
-			arg := strings.TrimSpace(args[1])
-			if strings.HasPrefix(arg, "fiber.TestConfig") {
-				return call
-			}
-			if arg == "-1" {
-				return fmt.Sprintf(".Test(%s, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})", args[0])
-			}
-			return fmt.Sprintf(
-				".Test(%s, fiber.TestConfig{Timeout: time.Duration(%s) * time.Millisecond})",
-				args[0],
-				arg,
-			)
-		})
+	dirs, err := fiberPackages(cwd)
+	if err != nil {
+		return err
+	}
+	srcs, err := projectAppSources(cwd)
+	if err != nil {
+		return err
+	}
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		// a test of an app is in a package of Fiber, or imports httptest for its requests;
+		// another type may have a method Test too, so in a package that does not import
+		// Fiber only an app that a package of Fiber of the project gives is changed
+		if dirs[filepath.Dir(rel)] {
+			return migrateAppTestContent(content, nil)
+		}
+		if !strings.Contains(content, `"net/http/httptest"`) {
+			return content
+		}
+		return migrateAppTestContent(content, srcs)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate app.Test calls: %w", err)
@@ -39,4 +50,292 @@ func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) 
 
 	cmd.Println("Migrating app.Test usages")
 	return nil
+}
+
+// migrateAppTestContent changes the calls of app.Test of content. With srcs, only a Test of
+// an app that srcs shows the file to get is changed.
+func migrateAppTestContent(content string, srcs *appSources) string {
+	if !strings.Contains(content, ".Test(") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	var apps *appResolver
+	if srcs != nil {
+		apps = newAppResolver(src.file, srcs)
+	}
+	fiber, needFiber := src.fiberName()
+	timeName := src.importName(timePath)
+	needTime := timeName == ""
+	if needTime {
+		timeName = "time"
+	}
+	imported := map[string]bool{}
+	for _, spec := range src.file.Imports {
+		if path, err := strconv.Unquote(spec.Path.Value); err == nil {
+			imported[packageNameOf(path)] = true
+		}
+		if spec.Name != nil {
+			imported[spec.Name.Name] = true
+		}
+	}
+
+	usedTime := false
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 2 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Test" {
+			return true
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && imported[id.Name] {
+			return true // a function of a package
+		}
+		if apps != nil && !apps.isApp(sel.X) {
+			return true
+		}
+		arg := call.Args[1]
+		switch a := arg.(type) {
+		case *ast.CompositeLit, *ast.FuncLit:
+			return true // a TestConfig already, or not a timeout
+		case *ast.BasicLit:
+			if a.Kind != token.INT {
+				return true
+			}
+		}
+		if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.SUB {
+			if lit, ok := u.X.(*ast.BasicLit); ok && lit.Value == "1" {
+				src.replace(arg, fiber+".TestConfig{Timeout: 0, FailOnTimeout: false}")
+				return true
+			}
+		}
+		src.replace(arg, fmt.Sprintf("%s.TestConfig{Timeout: %[2]s.Duration(%[3]s) * %[2]s.Millisecond, FailOnTimeout: true}",
+			fiber, timeName, src.text(arg)))
+		usedTime = true
+		return true
+	})
+
+	out := src.apply()
+	if out == content {
+		return content
+	}
+	if needFiber {
+		out = addImport(out, fiberV3Path)
+	}
+	if usedTime && needTime {
+		out = addImport(out, "time")
+	}
+	return out
+}
+
+// appSources holds what the packages of a project that import Fiber declare to give an app
+// of Fiber: functions and methods with a *fiber.App among their results, variables of a
+// package and fields of structs of that type.
+type appSources struct {
+	// funcs maps a function, as pkg.Name, and a method, as .Name, to its results.
+	funcs  map[string]appResults
+	vars   map[string]bool // as pkg.Name
+	fields map[string]bool
+}
+
+// appResults are the number of results of a function, and the index of each that is an
+// app of Fiber.
+type appResults struct {
+	apps []int
+	n    int
+}
+
+// projectAppSources returns what the Go files under cwd that import Fiber declare to give
+// an app of Fiber, the files that the filters of the migration leave out included.
+func projectAppSources(cwd string) (*appSources, error) {
+	srcs := &appSources{funcs: map[string]appResults{}, vars: map[string]bool{}, fields: map[string]bool{}}
+	if err := internal.ReadGoFiles(cwd, func(_, content string) {
+		if !importsFiber(content) {
+			return
+		}
+		if src, ok := parseForEdits(content); ok {
+			if fiber := src.importName(renameFiberPath); fiber != "" {
+				srcs.add(src.file, fiber)
+			}
+		}
+	}); err != nil {
+		return nil, fmt.Errorf("find the apps of fiber of the project: %w", err)
+	}
+	return srcs, nil
+}
+
+// add records what file, which names Fiber fiber, declares to give an app.
+func (a *appSources) add(file *ast.File, fiber string) {
+	pkg := file.Name.Name
+	isApp := func(t ast.Expr) bool {
+		star, ok := t.(*ast.StarExpr)
+		return ok && isPkgSelector(star.X, fiber, "App")
+	}
+	for _, d := range file.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			typs := fieldTypes(d.Type.Results)
+			var apps []int
+			for i, t := range typs {
+				if isApp(t) {
+					apps = append(apps, i)
+				}
+			}
+			if len(apps) == 0 {
+				continue
+			}
+			key := pkg + "." + d.Name.Name
+			if d.Recv != nil {
+				key = "." + d.Name.Name
+			}
+			a.funcs[key] = appResults{apps: apps, n: len(typs)}
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					made := len(vs.Values) == len(vs.Names) && isFiberNewCall(vs.Values[i], fiber)
+					if (vs.Type != nil && isApp(vs.Type)) || made {
+						a.vars[pkg+"."+name.Name] = true
+					}
+				}
+			}
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		st, ok := n.(*ast.StructType)
+		if !ok {
+			return true
+		}
+		for _, f := range st.Fields.List {
+			if !isApp(f.Type) {
+				continue
+			}
+			if len(f.Names) == 0 {
+				a.fields["App"] = true // embedded
+			}
+			for _, name := range f.Names {
+				a.fields[name.Name] = true
+			}
+		}
+		return true
+	})
+}
+
+// isFiberNewCall reports whether e is a call of fiber.New.
+func isFiberNewCall(e ast.Expr, fiber string) bool {
+	call, ok := e.(*ast.CallExpr)
+	return ok && isPkgSelector(call.Fun, fiber, funcNew)
+}
+
+// appResolver tells the expressions of a file that are apps of Fiber that its imports give,
+// as appSources knows them.
+type appResolver struct {
+	srcs  *appSources
+	quals map[string]string // the name of each import of the file, to that of its package
+	vars  map[string]bool   // the variables of the file assigned an app
+}
+
+func newAppResolver(file *ast.File, srcs *appSources) *appResolver {
+	r := &appResolver{srcs: srcs, quals: map[string]string{}, vars: map[string]bool{}}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := packageNameOf(path)
+		local := name
+		if spec.Name != nil {
+			local = spec.Name.Name
+		}
+		r.quals[local] = name
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			r.assign(n.Lhs, n.Rhs)
+		case *ast.ValueSpec:
+			lhs := make([]ast.Expr, len(n.Names))
+			for i, name := range n.Names {
+				lhs[i] = name
+			}
+			r.assign(lhs, n.Values)
+		}
+		return true
+	})
+	return r
+}
+
+// assign records the variables of lhs that rhs assigns an app.
+func (r *appResolver) assign(lhs, rhs []ast.Expr) {
+	if len(lhs) == len(rhs) {
+		for i := range lhs {
+			if id, ok := lhs[i].(*ast.Ident); ok && r.isApp(rhs[i]) {
+				r.vars[id.Name] = true
+			}
+		}
+		return
+	}
+	if len(rhs) != 1 {
+		return
+	}
+	call, ok := rhs[0].(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	res, ok := r.srcs.funcs[r.callKey(call)]
+	if !ok || res.n != len(lhs) {
+		return
+	}
+	for _, i := range res.apps {
+		if id, ok := lhs[i].(*ast.Ident); ok {
+			r.vars[id.Name] = true
+		}
+	}
+}
+
+// isApp reports whether e is an app of Fiber: a variable assigned one, a variable or a
+// field declared one, or a call of a function or a method that gives only one.
+func (r *appResolver) isApp(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.ParenExpr:
+		return r.isApp(e.X)
+	case *ast.Ident:
+		return r.vars[e.Name]
+	case *ast.SelectorExpr:
+		if id, ok := e.X.(*ast.Ident); ok {
+			if pkg, ok := r.quals[id.Name]; ok {
+				return r.srcs.vars[pkg+"."+e.Sel.Name]
+			}
+		}
+		return r.srcs.fields[e.Sel.Name]
+	case *ast.CallExpr:
+		res, ok := r.srcs.funcs[r.callKey(e)]
+		return ok && res.n == 1
+	}
+	return false
+}
+
+// callKey returns the key of appSources.funcs that call calls: pkg.Name for a function of an
+// imported package, .Name for a method.
+func (r *appResolver) callKey(call *ast.CallExpr) string {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	if id, ok := sel.X.(*ast.Ident); ok {
+		if pkg, ok := r.quals[id.Name]; ok {
+			return pkg + "." + sel.Sel.Name
+		}
+	}
+	return "." + sel.Sel.Name
 }

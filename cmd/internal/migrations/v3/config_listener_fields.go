@@ -2,7 +2,12 @@ package v3
 
 import (
 	"fmt"
+	"go/ast"
+	"go/token"
+	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -11,152 +16,590 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+// listenerFields are the fields of fiber.Config that v3 moved to fiber.ListenConfig, in
+// the order the settings are written there, with their names in v3.
+var listenerFields = []struct{ old, v3 string }{
+	{old: "Prefork", v3: "EnablePrefork"},
+	{old: "Network", v3: "ListenerNetwork"},
+	{old: "DisableStartupMessage", v3: "DisableStartupMessage"},
+	{old: "EnablePrintRoutes", v3: "EnablePrintRoutes"},
+}
+
+var testingPath = regexp.MustCompile(`^testing$`)
+
+// listenerSetting is one field of fiber.ListenConfig, with its value as written. A value
+// that is a constant of Fiber, such as fiber.NetworkTCP4, keeps the constant's name apart,
+// so that it is written with the name the file it goes to gives Fiber.
+type listenerSetting struct {
+	field, value string
+	fiberConst   string
+	// ident is the name of the variable that the value is, for a value that is no constant
+	ident    string
+	portable bool
+}
+
+func (l listenerSetting) String() string { return l.render("") }
+
+// render writes the setting for a file that names Fiber fiber, or "" to keep the value as
+// written.
+func (l listenerSetting) render(fiber string) string {
+	if l.fiberConst != "" && fiber != "" {
+		return l.field + ": " + fiber + "." + l.fiberConst
+	}
+	return l.field + ": " + l.value
+}
+
+type listenerSettings []listenerSetting
+
+func (l listenerSettings) String() string { return l.render("") }
+
+func (l listenerSettings) render(fiber string) string {
+	parts := make([]string, len(l))
+	for i, s := range l {
+		parts[i] = s.render(fiber)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// portable reports whether every value means the same in another function or file: a
+// literal, true or false, or a constant of Fiber.
+func (l listenerSettings) portable() bool {
+	for _, s := range l {
+		if !s.portable {
+			return false
+		}
+	}
+	return true
+}
+
+// listenerSite is a fiber.Config literal with listener fields, and the app made from it.
+type listenerSite struct {
+	lit      *ast.CompositeLit
+	direct   *ast.CallExpr  // a Listen called on the app that fiber.New returns
+	dropped  map[int]string // index of the element -> old field name
+	fn       ast.Node       // the function the app is made in, nil at package level
+	binding  string         // the expression the app is assigned to, "" when it is not
+	settings listenerSettings
+	bound    bool
+	// reread is set for an app whose settings may not be what they were when the app was
+	// made by the time its Listen reads them: they are left as notes
+	reread bool
+}
+
+// listenCall is a call of Listen or Listener that may be one of an app of Fiber.
+type listenCall struct {
+	call  *ast.CallExpr
+	cfg   *ast.CompositeLit // the fiber.ListenConfig literal it is given, if any
+	fn    ast.Node
+	recv  string
+	bound bool
+}
+
+// listenerFile is what a file holds of listener settings and of Listen calls.
+type listenerFile struct {
+	src   *sourceEdits
+	fiber string
+	sites []*listenerSite
+	calls []*listenCall
+	test  bool
+}
+
+// listenerGroup is what the files of a package hold of the settings of apps listened in another
+// file, and of the Listen calls that no app of their own file accounts for.
+type listenerGroup struct {
+	orphans   map[string]listenerSettings
+	receivers map[string]bool
+}
+
+// listenerScope is what the files of programs, or those of tests, hold: the group of each
+// package, and whether a Listen that no app of its file accounts for is in any of them. The two
+// scopes never mix: an app made in a test is not listened by the program.
+type listenerScope struct {
+	pkgs      map[string]*listenerGroup
+	receivers bool
+}
+
+// group returns the group of the package key.
+func (sc *listenerScope) group(key string) *listenerGroup {
+	g := sc.pkgs[key]
+	if g == nil {
+		g = &listenerGroup{orphans: map[string]listenerSettings{}, receivers: map[string]bool{}}
+		sc.pkgs[key] = g
+	}
+	return g
+}
+
+// orphanAction is what is done with the settings of an app listened in another file.
+type orphanAction int
+
+const (
+	orphanDrop  orphanAction = iota // remove them: no Listen exists to take them
+	orphanApply                     // move them to the Listen calls no app accounts for
+	orphanNote                      // leave a TODO: nothing says which Listen is whose
+)
+
+// action returns what is done with the settings of an app of the package listened in another
+// file: they move only to the one Listen of the package that no app accounts for. A Listen of
+// another package may be one of anything, so there the settings are left as a note.
+func (g *listenerGroup) action(anyReceivers bool) (orphanAction, listenerSettings) {
+	if len(g.orphans) == 1 && len(g.receivers) == 1 {
+		for _, s := range g.orphans {
+			if s.portable() {
+				return orphanApply, s
+			}
+		}
+	}
+	if anyReceivers {
+		return orphanNote, nil
+	}
+	return orphanDrop, nil
+}
+
+// MigrateConfigListenerFields moves Prefork, Network, DisableStartupMessage and
+// EnablePrintRoutes from fiber.Config to the fiber.ListenConfig of the Listen and Listener
+// calls of the app made with that config. An app made and listened in the same function
+// takes its own settings. The settings of an app listened elsewhere reach the Listen calls
+// no app of their file accounts for when nothing else could: one config and one receiver
+// among the files of a package. Otherwise they are left as TODO notes, or dropped where no
+// Listen exists, in tests or for settings that only change what is printed.
 func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	var enablePrefork string
-	var listenerNetwork string
-	var disableStartup string
-	var enablePrint string
-
-	reField := regexp.MustCompile(`\s*(Prefork|Network|DisableStartupMessage|EnablePrintRoutes):\s*([^,}]+),?\s*(//[^\n]*)?`)
-	changed1, err := internal.ChangeFileContent(cwd, func(content string) string {
-		reConfigStart := regexp.MustCompile(`fiber\.Config{`)
-
-		process := func(cfg string) string {
-			inner := cfg[len("fiber.Config{") : len(cfg)-1]
-			inner = reField.ReplaceAllStringFunc(inner, func(f string) string {
-				sub := reField.FindStringSubmatch(f)
-				if len(sub) >= 3 {
-					name := sub[1]
-					val := strings.TrimSpace(sub[2])
-					switch name {
-					case "Prefork":
-						if enablePrefork == "" {
-							enablePrefork = val
-						}
-					case "Network":
-						if listenerNetwork == "" {
-							listenerNetwork = val
-						}
-					case "DisableStartupMessage":
-						if disableStartup == "" {
-							disableStartup = val
-						}
-					case "EnablePrintRoutes":
-						if enablePrint == "" {
-							enablePrint = val
-						}
-					default:
-						// no-op
-					}
-					return ""
-				}
-				return f
-			})
-			inner = regexp.MustCompile(`,\s*,`).ReplaceAllString(inner, ",")
-			inner = strings.TrimSpace(inner)
-			inner = strings.TrimPrefix(inner, ",")
-			inner = strings.TrimSpace(inner)
-			if inner == "" {
-				return "fiber.Config{}"
-			}
-			if strings.Contains(inner, "\n") {
-				inner = strings.TrimSuffix(inner, ",")
-				inner = strings.TrimSpace(inner)
-				return "fiber.Config{\n" + inner + ",\n}"
-			}
-			inner = strings.TrimSuffix(inner, ",")
-			return "fiber.Config{" + inner + "}"
+	scopes := map[bool]*listenerScope{
+		false: {pkgs: map[string]*listenerGroup{}},
+		true:  {pkgs: map[string]*listenerGroup{}},
+	}
+	// The first walk only looks: what is done in a file depends on all of them.
+	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		f := analyzeListenerFile(content)
+		if f == nil {
+			return content
 		}
-
-		var b strings.Builder
-		last := 0
-		for _, loc := range reConfigStart.FindAllStringIndex(content, -1) {
-			b.WriteString(content[last:loc[0]]) //nolint:errcheck // WriteString never returns an error
-			start := loc[1]
-			end := extractBlock(content, start, '{', '}')
-			if end > start {
-				cfg := content[loc[0]:end]
-				b.WriteString(process(cfg)) //nolint:errcheck // WriteString never returns an error
-				last = end
-			} else {
-				b.WriteString(content[loc[0]:loc[1]]) //nolint:errcheck // WriteString never returns an error
-				last = loc[1]
+		sc := scopes[f.test]
+		g := sc.group(packageKey(filepath.Dir(rel), f.src.file.Name.Name))
+		for _, s := range f.sites {
+			if !s.bound {
+				g.orphans[s.settings.String()] = s.settings
 			}
 		}
-		b.WriteString(content[last:]) //nolint:errcheck // WriteString never returns an error
-		return b.String()
+		for _, c := range f.calls {
+			if !c.bound {
+				g.receivers[c.recv] = true
+				sc.receivers = true
+			}
+		}
+		return content
+	}); err != nil {
+		return fmt.Errorf("failed to migrate listener related config fields: %w", err)
+	}
+
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		f := analyzeListenerFile(content)
+		if f == nil {
+			return content
+		}
+		sc := scopes[f.test]
+		return f.migrate(sc.group(packageKey(filepath.Dir(rel), f.src.file.Name.Name)), sc.receivers)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to migrate listener related config fields: %w", err)
 	}
-
-	changed2, err := internal.ChangeFileContent(cwd, func(content string) string {
-		if enablePrefork == "" && listenerNetwork == "" && disableStartup == "" && enablePrint == "" {
-			return content
-		}
-
-		return replaceCall(content, ".Listen", func(call string, args []string) string {
-			if len(args) == 0 {
-				return call
-			}
-			if len(args) == 2 && strings.Contains(args[1], "fiber.ListenConfig") {
-				cfg := strings.TrimPrefix(args[1], "fiber.ListenConfig{")
-				cfg = strings.TrimSuffix(cfg, "}")
-				if enablePrefork != "" && !strings.Contains(cfg, "EnablePrefork:") {
-					if len(strings.TrimSpace(cfg)) > 0 {
-						cfg += ","
-					}
-					cfg += " EnablePrefork: " + enablePrefork
-				}
-				if listenerNetwork != "" && !strings.Contains(cfg, "ListenerNetwork:") {
-					if len(strings.TrimSpace(cfg)) > 0 {
-						cfg += ","
-					}
-					cfg += " ListenerNetwork: " + listenerNetwork
-				}
-				if disableStartup != "" && !strings.Contains(cfg, "DisableStartupMessage:") {
-					if len(strings.TrimSpace(cfg)) > 0 {
-						cfg += ","
-					}
-					cfg += " DisableStartupMessage: " + disableStartup
-				}
-				if enablePrint != "" && !strings.Contains(cfg, "EnablePrintRoutes:") {
-					if len(strings.TrimSpace(cfg)) > 0 {
-						cfg += ","
-					}
-					cfg += " EnablePrintRoutes: " + enablePrint
-				}
-				cfg = strings.TrimSuffix(strings.TrimSpace(cfg), ",")
-				return fmt.Sprintf(".Listen(%s, fiber.ListenConfig{%s})", args[0], cfg)
-			}
-
-			if len(args) == 1 {
-				var fields []string
-				if enablePrefork != "" {
-					fields = append(fields, "EnablePrefork: "+enablePrefork)
-				}
-				if listenerNetwork != "" {
-					fields = append(fields, "ListenerNetwork: "+listenerNetwork)
-				}
-				if disableStartup != "" {
-					fields = append(fields, "DisableStartupMessage: "+disableStartup)
-				}
-				if enablePrint != "" {
-					fields = append(fields, "EnablePrintRoutes: "+enablePrint)
-				}
-				return fmt.Sprintf(".Listen(%s, fiber.ListenConfig{%s})", args[0], strings.Join(fields, ", "))
-			}
-
-			return call
-		})
-	})
-	if err != nil {
-		return fmt.Errorf("failed to migrate listener related listen calls: %w", err)
-	}
-	if !changed1 && !changed2 {
+	if !changed {
 		return nil
 	}
 
 	cmd.Println("Migrating listener related config fields")
 	return nil
+}
+
+func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
+	action, orphanSettings := g.action(anyReceivers)
+	needFiber := false
+	for _, s := range f.sites {
+		var note func(old string, set listenerSetting) string
+		if (!s.bound && action == orphanNote && !f.test) || s.reread {
+			note = func(old string, set listenerSetting) string {
+				return fmt.Sprintf("// TODO: migrate %s: %s (%s in the fiber.ListenConfig of this app's Listen)", old, set.value, set)
+			}
+		}
+		if !s.bound && action == orphanDrop && !f.test {
+			// Prefork and Network change how an app listens wherever it does; the
+			// startup message settings only what it prints.
+			note = func(old string, set listenerSetting) string {
+				if old != "Prefork" && old != "Network" {
+					return ""
+				}
+				return fmt.Sprintf("// TODO: migrate %s: %s (%s in the fiber.ListenConfig of this app's Listen)", old, set.value, set)
+			}
+		}
+		f.src.dropElements(s.lit, func(i int) (bool, string) {
+			old, ok := s.dropped[i]
+			if !ok {
+				return false, ""
+			}
+			if note == nil {
+				return true, ""
+			}
+			kv := s.lit.Elts[i].(*ast.KeyValueExpr) //nolint:errcheck,forcetypeassert // dropped holds key-value elements only
+			return true, note(old, listenerSetting{field: newListenerField(old), value: f.src.text(kv.Value)})
+		})
+		for _, c := range f.calls {
+			if s.direct != nil && c.call == s.direct {
+				needFiber = f.applyListenSettings(c.call, c.cfg, s.settings) || needFiber
+			}
+		}
+	}
+	for _, c := range f.calls {
+		switch {
+		case c.bound:
+			for _, s := range f.sites {
+				if s.bound && !s.reread && f.callTakes(c, s) {
+					needFiber = f.applyListenSettings(c.call, c.cfg, s.settings) || needFiber
+				}
+			}
+		case action == orphanApply:
+			needFiber = f.applyListenSettings(c.call, c.cfg, orphanSettings) || needFiber
+		}
+	}
+	out := f.src.apply()
+	if needFiber && f.fiber == "" && out != f.src.content {
+		out = addImport(out, fiberV3Path)
+	}
+	return out
+}
+
+func newListenerField(old string) string {
+	for _, lf := range listenerFields {
+		if lf.old == old {
+			return lf.v3
+		}
+	}
+	return old
+}
+
+// applyListenSettings gives the call the settings: in the fiber.ListenConfig literal it is
+// given, which keeps the fields it sets, or in a new one. It reports whether new code names
+// the package of Fiber.
+func (f *listenerFile) applyListenSettings(call *ast.CallExpr, cfg *ast.CompositeLit, settings listenerSettings) bool {
+	fiber := f.fiber
+	if fiber == "" {
+		fiber = defaultFiberName
+	}
+	if cfg == nil {
+		if len(call.Args) != 1 {
+			return false
+		}
+		f.src.insertAt(call.Args[0].End(), ", "+fiber+".ListenConfig{"+settings.render(fiber)+"}")
+		return true
+	}
+	present := map[string]bool{}
+	for _, e := range cfg.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			if id, ok := kv.Key.(*ast.Ident); ok {
+				present[id.Name] = true
+			}
+		}
+	}
+	var add listenerSettings
+	for _, s := range settings {
+		if !present[s.field] {
+			add = append(add, s)
+		}
+	}
+	if len(add) == 0 {
+		return false
+	}
+	text := add.render(fiber)
+	if len(cfg.Elts) > 0 {
+		if start, end, own := f.src.ownsLine(cfg.Elts[len(cfg.Elts)-1]); own {
+			// A literal written over several lines gets a line of its own for each.
+			indentEnd := start
+			for indentEnd < len(f.src.content) && (f.src.content[indentEnd] == ' ' || f.src.content[indentEnd] == '\t') {
+				indentEnd++
+			}
+			indent := f.src.content[start:indentEnd]
+			var b strings.Builder
+			for _, s := range add {
+				b.WriteString(indent + s.render(fiber) + ",\n") //nolint:errcheck // strings.Builder.WriteString never fails
+			}
+			f.src.insertAt(f.src.file.FileStart+token.Pos(end), b.String())
+			return false
+		}
+		text = ", " + text
+	}
+	f.src.insertAt(cfg.Rbrace, text)
+	return false
+}
+
+// callTakes reports whether the Listen call is one of the app of the site.
+func (*listenerFile) callTakes(c *listenCall, s *listenerSite) bool {
+	if s.binding == "" {
+		return false
+	}
+	if c.recv == s.binding && (c.fn == s.fn || s.fn == nil) {
+		return true
+	}
+	return false
+}
+
+// analyzeListenerFile finds the listener settings of the file and its Listen calls. It
+// returns nil for a file that holds neither, or that does not parse.
+func analyzeListenerFile(content string) *listenerFile {
+	if !strings.Contains(content, ".Listen") && !strings.Contains(content, "Prefork") &&
+		!strings.Contains(content, "Network") && !strings.Contains(content, "DisableStartupMessage") &&
+		!strings.Contains(content, "EnablePrintRoutes") {
+		return nil
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return nil
+	}
+	f := &listenerFile{
+		src:   src,
+		fiber: src.importName(renameFiberPath),
+		test:  src.importName(testingPath) != "",
+	}
+
+	parents := src.parents()
+	enclosingFunc := func(n ast.Node) ast.Node {
+		for p := parents[n]; p != nil; p = parents[p] {
+			switch p.(type) {
+			case *ast.FuncDecl, *ast.FuncLit:
+				return p
+			}
+		}
+		return nil
+	}
+
+	imported := map[string]bool{}
+	for _, spec := range src.file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		if spec.Name != nil {
+			imported[spec.Name.Name] = true
+		} else {
+			imported[packageNameOf(path)] = true
+		}
+	}
+
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CompositeLit:
+			if f.fiber != "" && isPkgSelector(n.Type, f.fiber, "Config") {
+				if s := f.site(n, parents, enclosingFunc); s != nil {
+					f.sites = append(f.sites, s)
+				}
+			}
+		case *ast.CallExpr:
+			sel, ok := n.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "Listen" && sel.Sel.Name != "Listener") {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok && imported[id.Name] {
+				return true // a function of a package, such as net.Listen
+			}
+			c := &listenCall{call: n, fn: enclosingFunc(n), recv: src.text(sel.X)}
+			switch len(n.Args) {
+			case 1:
+			case 2:
+				lit, ok := n.Args[1].(*ast.CompositeLit)
+				if !ok || f.fiber == "" || !isPkgSelector(lit.Type, f.fiber, "ListenConfig") {
+					return true
+				}
+				c.cfg = lit
+			default:
+				return true
+			}
+			f.calls = append(f.calls, c)
+		}
+		return true
+	})
+	if len(f.sites) == 0 && len(f.calls) == 0 {
+		return nil
+	}
+
+	// An app made and listened in the same function, or made at package level, takes its
+	// own settings. A site whose app is listened in no call of the file is an orphan.
+	for _, c := range f.calls {
+		for _, s := range f.sites {
+			if f.callTakes(c, s) {
+				c.bound, s.bound = true, true
+			}
+		}
+	}
+	for _, s := range f.sites {
+		if s.direct != nil {
+			s.bound = true
+		}
+		if s.direct != nil {
+			for _, c := range f.calls {
+				if c.call == s.direct {
+					c.bound = true
+				}
+			}
+		}
+		// An app listened after it is made reads at its Listen what its config read when it
+		// was made: only a constant, or a variable the function does not set again, is the same.
+		if s.bound && s.direct == nil {
+			for _, set := range s.settings {
+				if !set.portable && (set.ident == "" || assignedIn(s.fn, set.ident)) {
+					s.reread = true
+				}
+			}
+		}
+	}
+	return f
+}
+
+// assignedIn reports whether fn sets the variable name after its declaration: assigns it, steps
+// it, or takes its address.
+func assignedIn(fn ast.Node, name string) bool {
+	if fn == nil {
+		return true
+	}
+	isName := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	set := false
+	ast.Inspect(fn, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			set = set || (n.Tok != token.DEFINE && slices.ContainsFunc(n.Lhs, isName))
+		case *ast.IncDecStmt:
+			set = set || isName(n.X)
+		case *ast.UnaryExpr:
+			set = set || (n.Op == token.AND && isName(n.X))
+		case *ast.RangeStmt:
+			set = set || (n.Tok == token.ASSIGN && ((n.Key != nil && isName(n.Key)) || (n.Value != nil && isName(n.Value))))
+		}
+		return !set
+	})
+	return set
+}
+
+// site returns the listener settings of a fiber.Config literal and how its app is held, or
+// nil for a literal without listener fields.
+func (f *listenerFile) site(lit *ast.CompositeLit, parents map[ast.Node]ast.Node, enclosingFunc func(ast.Node) ast.Node) *listenerSite {
+	s := &listenerSite{lit: lit, dropped: map[int]string{}}
+	byField := map[string]ast.Expr{}
+	for i, e := range lit.Elts {
+		kv, ok := e.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		for _, lf := range listenerFields {
+			if key.Name == lf.old {
+				s.dropped[i] = lf.old
+				byField[lf.old] = kv.Value
+			}
+		}
+	}
+	if len(s.dropped) == 0 {
+		return nil
+	}
+	for _, lf := range listenerFields {
+		v, ok := byField[lf.old]
+		if !ok {
+			continue
+		}
+		set := listenerSetting{field: lf.v3, value: f.src.text(v)}
+		switch v := v.(type) {
+		case *ast.BasicLit:
+			set.portable = true
+		case *ast.Ident:
+			set.portable = v.Name == identTrue || v.Name == identFalse
+			if !set.portable {
+				set.ident = v.Name
+			}
+		case *ast.SelectorExpr:
+			if isPkgSelector(v, f.fiber, v.Sel.Name) {
+				set.portable, set.fiberConst = true, v.Sel.Name
+			}
+		}
+		s.settings = append(s.settings, set)
+	}
+
+	// The call of fiber.New that makes the app: the literal is its argument, or the
+	// literal is held in a variable that is.
+	newCall := f.newCallOf(lit, parents)
+	if newCall == nil {
+		if name := assignedName(lit, parents); name != "" {
+			fn := enclosingFunc(lit)
+			ast.Inspect(f.src.file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || newCall != nil || !f.isNew(call) || enclosingFunc(call) != fn {
+					return true
+				}
+				for _, a := range call.Args {
+					if id, ok := a.(*ast.Ident); ok && id.Name == name {
+						newCall = call
+					}
+				}
+				return true
+			})
+		}
+	}
+	if newCall == nil {
+		return s
+	}
+	s.fn = enclosingFunc(newCall)
+	switch p := parents[newCall].(type) {
+	case *ast.AssignStmt:
+		for i, rhs := range p.Rhs {
+			if rhs == newCall && i < len(p.Lhs) {
+				s.binding = f.src.text(p.Lhs[i])
+			}
+		}
+	case *ast.ValueSpec:
+		for i, v := range p.Values {
+			if v == newCall && i < len(p.Names) {
+				s.binding = p.Names[i].Name
+			}
+		}
+	case *ast.SelectorExpr:
+		// A Listen called on the app that fiber.New returns.
+		if call, ok := parents[p].(*ast.CallExpr); ok && call.Fun == p && (p.Sel.Name == "Listen" || p.Sel.Name == "Listener") {
+			s.direct = call
+		}
+	}
+	return s
+}
+
+// newCallOf returns the call of fiber.New that the literal is an argument of.
+func (f *listenerFile) newCallOf(lit *ast.CompositeLit, parents map[ast.Node]ast.Node) *ast.CallExpr {
+	call, ok := parents[lit].(*ast.CallExpr)
+	if !ok || !f.isNew(call) || !slices.Contains(call.Args, ast.Expr(lit)) {
+		return nil
+	}
+	return call
+}
+
+func (f *listenerFile) isNew(call *ast.CallExpr) bool {
+	return isPkgSelector(call.Fun, f.fiber, funcNew) || isPkgSelector(call.Fun, f.fiber, "NewWithCustomCtx")
+}
+
+// assignedName returns the name of the variable the literal is assigned to, if any.
+func assignedName(lit *ast.CompositeLit, parents map[ast.Node]ast.Node) string {
+	switch p := parents[lit].(type) {
+	case *ast.AssignStmt:
+		for i, rhs := range p.Rhs {
+			if rhs == lit && i < len(p.Lhs) {
+				if id, ok := p.Lhs[i].(*ast.Ident); ok {
+					return id.Name
+				}
+			}
+		}
+	case *ast.ValueSpec:
+		for i, v := range p.Values {
+			if v == lit && i < len(p.Names) {
+				return p.Names[i].Name
+			}
+		}
+	}
+	return ""
 }

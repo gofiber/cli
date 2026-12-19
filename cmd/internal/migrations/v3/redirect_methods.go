@@ -1,12 +1,10 @@
 package v3
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
-	"go/format"
-	"go/parser"
 	"go/token"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -15,76 +13,19 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+// The notes put above a redirect whose behavior v3 changed.
+const (
+	redirectStatusNote = "// TODO: v3 redirects with 303 See Other by default, where v2 used 302 Found"
+	redirectQueryNote  = `// TODO: v3 takes the query of a route from RedirectConfig.Queries, where v2 took it from the "queries" key of the map`
+)
+
+// MigrateRedirectMethods turns the redirects of the Ctx of v2, c.Redirect(location, status),
+// c.RedirectBack(fallback, status) and c.RedirectToRoute(name, params, status), into the
+// Redirect of v3: c.Redirect().Status(status).To(location), .Back(fallback) and
+// .Route(name, RedirectConfig). v3 redirects with 303 See Other where v2 redirected with
+// 302 Found, so a redirect without a status gets a note.
 func MigrateRedirectMethods(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		orig := content
-
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, "", content, parser.ParseComments)
-		if err != nil {
-			return content
-		}
-
-		modified := false
-
-		ast.Inspect(file, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-
-			ident := GetBaseIdent(sel.X)
-			if ident == nil || !isFiberCtx(orig, ident.Name) {
-				return true
-			}
-
-			switch sel.Sel.Name {
-			case "Redirect":
-				if len(call.Args) == 0 {
-					return true
-				}
-
-				if len(call.Args) > 1 {
-					*call = wrapWithRedirectStatus(sel.X, call.Args[0], call.Args[1], "To")
-				} else {
-					redirectCall := &ast.CallExpr{Fun: &ast.SelectorExpr{X: sel.X, Sel: ast.NewIdent("Redirect")}}
-					*call = ast.CallExpr{
-						Fun:  &ast.SelectorExpr{X: redirectCall, Sel: ast.NewIdent("To")},
-						Args: []ast.Expr{call.Args[0]},
-					}
-				}
-				modified = true
-			case "RedirectBack":
-				transformRedirectCall(call, sel.X, "Back", func(ctx ast.Expr, args []ast.Expr, status ast.Expr) ast.CallExpr {
-					return wrapWithRedirectStatus(ctx, args[0], status, "Back")
-				})
-				modified = true
-			case "RedirectToRoute":
-				transformRedirectCall(call, sel.X, "Route", wrapRouteWithStatus)
-				modified = true
-			default:
-				return true
-			}
-
-			return true
-		})
-
-		if !modified {
-			return content
-		}
-
-		var buf bytes.Buffer
-		if err := format.Node(&buf, fset, file); err == nil {
-			content = buf.String()
-		}
-
-		return content
-	})
+	changed, err := internal.ChangeFileContent(cwd, migrateRedirectContent)
 	if err != nil {
 		return fmt.Errorf("failed to migrate redirect methods: %w", err)
 	}
@@ -96,56 +37,140 @@ func MigrateRedirectMethods(cmd *cobra.Command, cwd string, _, _ *semver.Version
 	return nil
 }
 
-func transformRedirectCall(call *ast.CallExpr, ctx ast.Expr, method string, statusWrapper func(ast.Expr, []ast.Expr, ast.Expr) ast.CallExpr) {
-	redirectCall := &ast.CallExpr{Fun: &ast.SelectorExpr{X: ctx, Sel: ast.NewIdent("Redirect")}}
-	args := call.Args
-
-	if len(call.Args) > 1 && isStatusArg(call.Args[len(call.Args)-1]) {
-		statusArg := call.Args[len(call.Args)-1]
-		args = call.Args[:len(call.Args)-1]
-		*call = statusWrapper(ctx, args, statusArg)
-		return
+func migrateRedirectContent(content string) string {
+	if !strings.Contains(content, ".Redirect") {
+		return content
 	}
-
-	*call = ast.CallExpr{
-		Fun:  &ast.SelectorExpr{X: redirectCall, Sel: ast.NewIdent(method)},
-		Args: args,
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
 	}
-}
+	fiber, addFiber := src.fiberName()
+	parents := src.parents()
+	needFiber := false
 
-func wrapWithRedirectStatus(ctx, target, status ast.Expr, method string) ast.CallExpr {
-	redirectCall := &ast.CallExpr{Fun: &ast.SelectorExpr{X: ctx, Sel: ast.NewIdent("Redirect")}}
-
-	redirectStatus := &ast.CallExpr{Fun: &ast.SelectorExpr{X: redirectCall, Sel: ast.NewIdent("Status")}, Args: []ast.Expr{status}}
-
-	return ast.CallExpr{
-		Fun:  &ast.SelectorExpr{X: redirectStatus, Sel: ast.NewIdent(method)},
-		Args: []ast.Expr{target},
-	}
-}
-
-func wrapRouteWithStatus(ctx ast.Expr, args []ast.Expr, status ast.Expr) ast.CallExpr {
-	redirectCall := &ast.CallExpr{Fun: &ast.SelectorExpr{X: ctx, Sel: ast.NewIdent("Redirect")}}
-
-	redirectStatus := &ast.CallExpr{Fun: &ast.SelectorExpr{X: redirectCall, Sel: ast.NewIdent("Status")}, Args: []ast.Expr{status}}
-
-	return ast.CallExpr{
-		Fun:  &ast.SelectorExpr{X: redirectStatus, Sel: ast.NewIdent("Route")},
-		Args: args,
-	}
-}
-
-func isStatusArg(expr ast.Expr) bool {
-	switch v := expr.(type) {
-	case *ast.BasicLit:
-		return v.Kind == token.INT
-	case *ast.UnaryExpr:
-		return (v.Op == token.ADD || v.Op == token.SUB) && isStatusArg(v.X)
-	case *ast.SelectorExpr:
-		if ident, ok := v.X.(*ast.Ident); ok {
-			return (ident.Name == "fiber" || ident.Name == "http") && strings.HasPrefix(v.Sel.Name, "Status")
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || call.Ellipsis.IsValid() {
+			return true
 		}
-	}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		ident := GetBaseIdent(sel.X)
+		if ident == nil || !isFiberCtx(content, ident.Name) {
+			return true
+		}
 
-	return false
+		var method, target string
+		var status ast.Expr
+		var notes []string
+		args := call.Args
+		switch sel.Sel.Name {
+		case "Redirect":
+			if len(args) == 0 {
+				return true // the Redirect of v3
+			}
+			method, target = "To", src.text(args[0])
+			if len(args) > 1 {
+				status = args[1]
+			}
+		case "RedirectBack":
+			method = "Back"
+			if len(args) > 0 {
+				target = src.text(args[0])
+			}
+			if len(args) > 1 {
+				status = args[1]
+			}
+		case "RedirectToRoute":
+			if len(args) == 0 {
+				return true
+			}
+			// RedirectToRoute(routeName string, params Map, status ...int) of v2
+			method, target = "Route", src.text(args[0])
+			if len(args) > 2 {
+				status = args[2]
+			}
+			if len(args) > 1 && !isNilIdent(args[1]) {
+				cfg, note := redirectConfig(src, args[1], fiber)
+				target += ", " + cfg
+				needFiber = true
+				if note != "" {
+					notes = append(notes, note)
+				}
+			}
+		default:
+			return true
+		}
+
+		chain := src.text(sel.X) + ".Redirect()"
+		if status != nil {
+			chain += ".Status(" + src.text(status) + ")"
+		} else {
+			notes = append(notes, redirectStatusNote)
+		}
+		src.replace(call, chain+"."+method+"("+target+")")
+		for p := parents[call]; p != nil; p = parents[p] {
+			if stmt, ok := p.(ast.Stmt); ok {
+				for _, note := range notes {
+					src.noteAbove(stmt, note)
+				}
+				break
+			}
+		}
+		return false
+	})
+
+	out := src.apply()
+	if needFiber && addFiber && out != content {
+		out = addImport(out, fiberV3Path)
+	}
+	return out
+}
+
+// redirectConfig returns the RedirectConfig of v3 that holds the params of the route that
+// RedirectToRoute took, and a note when the migration cannot tell whether the map holds the
+// query under its "queries" key, which v3 takes from Queries.
+func redirectConfig(src *sourceEdits, params ast.Expr, fiber string) (cfg, note string) {
+	lit, ok := params.(*ast.CompositeLit)
+	if !ok {
+		return fmt.Sprintf("%s.RedirectConfig{Params: %s}", fiber, src.text(params)), redirectQueryNote
+	}
+	var kept []string
+	queries := ""
+	for _, e := range lit.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			if key, ok := stringValue(kv.Key); ok && key == "queries" {
+				queries = src.text(kv.Value)
+				continue
+			}
+		}
+		kept = append(kept, src.text(e))
+	}
+	if queries == "" {
+		return fmt.Sprintf("%s.RedirectConfig{Params: %s}", fiber, src.text(params)), ""
+	}
+	typ := ""
+	if lit.Type != nil {
+		typ = src.text(lit.Type)
+	}
+	return fmt.Sprintf("%s.RedirectConfig{Params: %s{%s}, Queries: %s}", fiber, typ, strings.Join(kept, ", "), queries), ""
+}
+
+// isNilIdent reports whether e is the identifier nil.
+func isNilIdent(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == identNil
+}
+
+// stringValue returns the string a literal holds.
+func stringValue(e ast.Expr) (string, bool) {
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	v, err := strconv.Unquote(lit.Value)
+	return v, err == nil
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Masterminds/semver/v3"
@@ -147,7 +148,7 @@ func main() {
 	at.NotContains(content, "keyauth.TokenFromContext")
 	at.NotContains(content, "ContextKey")
 	at.Contains(content, ".Use(\"/api\", app)")
-	at.Contains(content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(250) * time.Millisecond})")
+	at.Contains(content, "app.Test(req, fiber.TestConfig{Timeout: time.Duration(250) * time.Millisecond, FailOnTimeout: true})")
 	at.Contains(content, ".Listen(")
 	at.Contains(content, "MIMETextJavaScript")
 	at.NotContains(content, "MIMEApplicationJavaScript")
@@ -346,6 +347,33 @@ require github.com/gofiber/fiber/v2 v2.0.0`
 	assert.Error(t, cmdinternal.RunGoMod(dir))
 }
 
+// A module that does not vendor its dependencies is not given a vendor directory:
+// go mod vendor runs only where one already exists.
+func Test_RunGoMod_VendorsOnlyVendoredModules(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"),
+		[]byte("module example\n\nrequire github.com/gofiber/fiber/v2 v2.0.0\n"), 0o600))
+
+	origExec := cmdinternal.ExecCommand
+	var run []string
+	cmdinternal.ExecCommand = func(name string, args ...string) *exec.Cmd {
+		run = append(run, strings.Join(append([]string{name}, args...), " "))
+		cs := append([]string{"-test.run=TestHelperProcess", "--", name}, args...)
+		cmd := exec.CommandContext(context.Background(), os.Args[0], cs...) // #nosec G204 -- safe for test
+		cmd.Env = []string{"GO_WANT_HELPER_PROCESS=1"}
+		return cmd
+	}
+	defer func() { cmdinternal.ExecCommand = origExec }()
+
+	require.NoError(t, cmdinternal.RunGoMod(dir))
+	assert.Equal(t, []string{"go mod tidy", "go mod download"}, run)
+
+	run = nil
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "vendor"), 0o750))
+	require.NoError(t, cmdinternal.RunGoMod(dir))
+	assert.Equal(t, []string{"go mod tidy", "go mod download", "go mod vendor"}, run)
+}
+
 func Test_Migrate_ForceAndSkip(t *testing.T) {
 	dir := t.TempDir()
 	gomod := `module example
@@ -394,7 +422,9 @@ require github.com/gofiber/fiber/v3 v3.0.0
 		require.NoError(t, err)
 		assert.Contains(t, out, "Migration from Fiber 2.0.0 to 3.0.0")
 		assert.NotContains(t, out, "Migrating Go packages")
-		assert.Len(t, cmds, 6)
+		// go mod tidy and download, before and after the dependencies are moved; the
+		// project has no vendor directory, so go mod vendor does not run.
+		assert.Len(t, cmds, 4)
 	})
 
 	t.Run("force skip go mod", func(t *testing.T) {
@@ -475,8 +505,8 @@ func Test_Migrate_WithHash(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.1-0.20200102030405-"+hash[:12]+`"}`))
 
 	cmd := newMigrateCmd()
 	setupCmd()
@@ -509,8 +539,8 @@ func Test_Migrate_WithHash_UpdatePseudoVersion(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-03T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.1-0.20200103030405-"+hash[:12]+`"}`))
 
 	cmd := newMigrateCmd()
 	setupCmd()
@@ -544,8 +574,8 @@ func Test_Migrate_WithHash_DowngradeWithForce(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.1-0.20200102030405-"+hash[:12]+`"}`))
 
 	t.Run("without force", func(t *testing.T) {
 		cmd := newMigrateCmd()
@@ -634,8 +664,8 @@ func Test_Migrate_WithHash_RequireBlock(t *testing.T) {
 	httpmock.Activate()
 	defer httpmock.DeactivateAndReset()
 	clearHTTPCache()
-	commitURL := "https://api.github.com/repos/gofiber/fiber/commits/" + short
-	httpmock.RegisterResponder(http.MethodGet, commitURL, httpmock.NewBytesResponder(200, []byte(`{"sha":"`+hash+`","commit":{"committer":{"date":"2020-01-02T03:04:05Z"}}}`)))
+	commitInfo := "https://proxy.golang.org/github.com/gofiber/fiber/v3/@v/" + short + ".info"
+	httpmock.RegisterResponder(http.MethodGet, commitInfo, httpmock.NewStringResponder(200, `{"Version":"`+"v3.0.0-beta.5.0.20200102030405-"+hash[:12]+`"}`))
 
 	cmd := newMigrateCmd()
 	setupCmd()

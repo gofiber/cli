@@ -18,19 +18,49 @@ fiber migrate --to 3.0.0
 ## Flags
 
 - `-t`, `--to` – Target version to migrate to. Defaults to the latest release
-- `--hash` – Commit hash for the Fiber version when migrating to a pseudo version
+- `--hash` – Commit hash for the Fiber version when migrating to a pseudo version: the version that the Go module proxy gives the commit, of the major of `--to`
 - `--third-party` – Refresh third-party modules like `contrib`, `storage`, or `template`. Provide a comma-separated list (e.g. `--third-party=contrib,storage`) and append `@<commit>` to pin to a specific commit
 - `-f`, `--force` – Force migration even if already on the target version
-- `-s`, `--skip_go_mod` – Skip running `go mod tidy`, `go mod download`, and `go mod vendor`
+- `-s`, `--skip_go_mod` – Skip running `go mod tidy`, `go mod download`, and `go mod vendor`. Without it, `go mod vendor` runs only in modules that already have a `vendor` directory
 - `-v`, `--verbose` – Enable verbose output during migration
 - `--include` – Comma-separated list of files to include in the migration. Supports glob and regex patterns
 - `--exclude` – Comma-separated list of files to exclude from the migration. Supports glob and regex patterns
+
+`--include` and `--exclude` choose the files that change. The migration still reads the
+other files to learn what the project holds, such as the packages that import Fiber or the
+middlewares that the app registers.
 
 ## Files that are left as they were
 
 When a rewrite would leave a Go file that does not parse, `fiber migrate` keeps the
 file as it was, goes on with the other files, and lists the skipped files at the end
 of the run. Migrate them by hand.
+
+## Notes left in the code
+
+Where the code relies on a default that v3 changed, or a use cannot be migrated
+safely, `fiber migrate` writes the v3 form where it can and puts a `// TODO:`
+comment above the code: a redirect that answers 303 See Other where v2 answered
+302 Found, or a session that ends after 30 minutes without a request where v2 kept it
+for 24 hours. Find them with:
+
+```bash
+git diff -U0 | grep '^+.*// TODO'
+```
+
+## Loggers of your own
+
+A logger made for the `AllLogger` of v2 gets the `WithContext(ctx any)` of v3, which
+takes the context back where the method uses it, and a method `Logger() any` that
+returns the logger. A logger whose type has a field `Logger`, such as one that embeds
+the `*log.Logger` of the standard library, gets an adapter type of its name with `V3`
+behind it, which has the method and stands for the logger where it is an `AllLogger`.
+The logger goes in its adapter where it is given to `SetLogger`, or to a variable, a
+parameter, a result or a field of the type `AllLogger` that the same file declares: a
+literal, a variable or a parameter of its type, or what a function of the module that
+returns one returns. A logger there that the migration cannot tell gets a `// TODO:` note
+that names the adapters it may need. Where another file declares the `AllLogger` it is
+given to, put such a logger in its adapter by hand.
 
 ## Examples
 

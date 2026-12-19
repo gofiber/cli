@@ -12,6 +12,16 @@ import (
 	"github.com/gofiber/cli/cmd/internal/migrations/v3"
 )
 
+// writeFiles writes each file of files under dir, by its path with slashes.
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	}
+}
+
 func writeTempFile(t *testing.T, dir, content string) string {
 	t.Helper()
 	path := filepath.Join(dir, "main.go")

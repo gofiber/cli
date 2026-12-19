@@ -33,6 +33,7 @@ func handler(c fiber.Ctx) error {
     _ = ok
     return nil
 }`)
+	writeMiddlewareSetup(t, dir)
 
 	var buf bytes.Buffer
 	cmd := newCmd(&buf)
@@ -40,7 +41,8 @@ func handler(c fiber.Ctx) error {
 
 	content := readFile(t, file)
 	assert.Contains(t, content, `id := requestid.FromContext(c)`)
-	assert.Contains(t, content, `csrfToken, ok := csrf.TokenFromContext(c), true`)
+	// v2's ok said whether the middleware had set the value; FromContext returns "" then.
+	assert.Contains(t, content, `csrfToken, ok := csrf.TokenFromContext(c), csrf.TokenFromContext(c) != ""`)
 	assert.Contains(t, content, `token := keyauth.TokenFromContext(c)`)
 	assert.Contains(t, buf.String(), "Migrating middleware locals")
 }
@@ -60,13 +62,14 @@ func handler(c fiber.Ctx) error {
     _ = ok
     return nil
 }`)
+	writeMiddlewareSetup(t, dir)
 
 	var buf bytes.Buffer
 	cmd := newCmd(&buf)
 	require.NoError(t, v3.MigrateMiddlewareLocals(cmd, dir, nil, nil))
 
 	contentAfterFirstRun := readFile(t, file)
-	assert.Contains(t, contentAfterFirstRun, `csrfToken, ok := csrf.TokenFromContext(c), true`)
+	assert.Contains(t, contentAfterFirstRun, `csrfToken, ok := csrf.TokenFromContext(c), csrf.TokenFromContext(c) != ""`)
 	assert.Contains(t, buf.String(), "Migrating middleware locals")
 
 	buf.Reset()
@@ -454,4 +457,232 @@ var _ = csrf.New(csrf.Config{
 	assert.NotContains(t, content, `"csrf_token"`)
 	_, err = parser.ParseFile(token.NewFileSet(), file, content, parser.AllErrors)
 	require.NoError(t, err)
+}
+
+// writeMiddlewareSetup adds to dir a file that makes the requestid, keyauth and basicauth
+// middlewares with their default keys, and csrf with the ContextKey "csrf".
+func writeMiddlewareSetup(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "setup.go"), []byte(`package main
+
+import (
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/basicauth"
+	"github.com/gofiber/fiber/v2/middleware/csrf"
+	"github.com/gofiber/fiber/v2/middleware/keyauth"
+	"github.com/gofiber/fiber/v2/middleware/requestid"
+)
+
+func setup(app *fiber.App) {
+	app.Use(requestid.New())
+	app.Use(keyauth.New())
+	app.Use(basicauth.New(basicauth.Config{}))
+	app.Use(csrf.New(csrf.Config{ContextKey: "csrf"}))
+}
+`), 0o600))
+}
+
+// The keys of v2's middlewares are only taken for theirs in a project that uses the
+// middleware: a key the app sets itself stays a key of Locals. A value v3 does not expose,
+// the basicauth password, is left with a note, and the imports the new calls need are added.
+func Test_MigrateMiddlewareLocals_OnlyUsedMiddlewares(t *testing.T) {
+	t.Parallel()
+
+	own := t.TempDir()
+	ownFile := writeTempFile(t, own, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func handler(c fiber.Ctx) error {
+	tok, _ := c.Locals("token").(string)
+	return c.JSON(fiber.Map{"t": tok, "u": c.Locals("username"), "s": c.Locals("session")})
+}
+`)
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&buf), own, nil, nil))
+	assert.Contains(t, readFile(t, ownFile), "\ttok, _ := c.Locals(\"token\").(string)\n")
+	assert.Contains(t, readFile(t, ownFile), `fiber.Map{"t": tok, "u": c.Locals("username"), "s": c.Locals("session")}`)
+
+	used := t.TempDir()
+	writeMiddlewareSetup(t, used)
+	require.NoError(t, os.WriteFile(filepath.Join(used, "rid.go"), []byte(`package main
+
+import "github.com/gofiber/fiber/v2/middleware/requestid"
+
+var _ = requestid.New(requestid.Config{ContextKey: "rid"})
+`), 0o600))
+	file := writeTempFile(t, used, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func handler(c fiber.Ctx) error {
+	rid, ok := c.Locals("rid").(string)
+	pass := c.Locals("password")
+	c.Locals("requestid", "set by the app")
+	return c.JSON(fiber.Map{"rid": rid, "ok": ok, "pass": pass, "user": c.Locals("username")})
+}
+`)
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&buf), used, nil, nil))
+	content := readFile(t, file)
+	assert.Contains(t, content, "\trid, ok := requestid.FromContext(c), requestid.FromContext(c) != \"\"\n")
+	assert.Contains(t, content, "\t// TODO: v3's basicauth middleware does not expose the password\n\tpass := c.Locals(\"password\")\n")
+	assert.Contains(t, content, "\tc.Locals(\"requestid\", \"set by the app\")\n")
+	assert.Contains(t, content, `"user": basicauth.UsernameFromContext(c)`)
+	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3/middleware/basicauth\"\n")
+	assert.Contains(t, content, "\t\"github.com/gofiber/fiber/v3/middleware/requestid\"\n")
+	assert.NotContains(t, readFile(t, filepath.Join(used, "rid.go")), "ContextKey")
+}
+
+// A key that a config sets with a constant of its package is resolved, in its file or in
+// another one; a key the migration cannot resolve keeps its field, with a note, rather than
+// losing the reads of it.
+func Test_MigrateMiddlewareLocals_ConstantKey(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"keys.go": `package main
+
+const shared = "rid-shared"
+`,
+		"main.go": `package main
+
+import (
+	"os"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v2/middleware/requestid"
+)
+
+const key = "req-id"
+
+func setup(app *fiber.App) {
+	app.Use(requestid.New(requestid.Config{ContextKey: key}))
+	app.Use(requestid.New(requestid.Config{ContextKey: shared, Header: "X-Shared-ID"}))
+	app.Use(requestid.New(requestid.Config{ContextKey: os.Getenv("RID_KEY")}))
+}
+
+func handler(c fiber.Ctx) error {
+	return c.JSON(fiber.Map{"a": c.Locals("req-id"), "b": c.Locals(shared), "c": c.Locals(key)})
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"os"
+
+	"github.com/gofiber/fiber/v2/middleware/requestid"
+	"github.com/gofiber/fiber/v3"
+)
+
+const key = "req-id"
+
+func setup(app *fiber.App) {
+	app.Use(requestid.New(requestid.Config{}))
+	app.Use(requestid.New(requestid.Config{Header: "X-Shared-ID"}))
+	// TODO: v3 keeps the value of the requestid middleware out of Locals: read it with requestid.FromContext(c) where the app reads c.Locals(os.Getenv("RID_KEY")), and remove ContextKey
+	app.Use(requestid.New(requestid.Config{ContextKey: os.Getenv("RID_KEY")}))
+}
+
+func handler(c fiber.Ctx) error {
+	return c.JSON(fiber.Map{"a": requestid.FromContext(c), "b": requestid.FromContext(c), "c": requestid.FromContext(c)})
+}
+`, readFile(t, filepath.Join(dir, "main.go")))
+}
+
+// A key of Locals that the app writes itself is not taken for a middleware's: its reads
+// stay, with a note, as the app may read the value it wrote.
+func Test_MigrateMiddlewareLocals_AppWrites(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"auth.go": `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v2/middleware/keyauth"
+)
+
+func protect(app *fiber.App) {
+	app.Use("/admin", keyauth.New(keyauth.Config{}))
+}
+`,
+		"handlers.go": `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func login(c fiber.Ctx) error {
+	c.Locals("token", "issued by the app")
+	return c.Next()
+}
+
+func whoami(c fiber.Ctx) error {
+	tok, _ := c.Locals("token").(string)
+	return c.SendString(tok)
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func login(c fiber.Ctx) error {
+	c.Locals("token", "issued by the app")
+	return c.Next()
+}
+
+func whoami(c fiber.Ctx) error {
+	// TODO: the app sets this key of Locals itself, and the keyauth middleware of v2 kept its value under it: if this read is the middleware's, use keyauth.TokenFromContext(c)
+	tok, _ := c.Locals("token").(string)
+	return c.SendString(tok)
+}
+`, readFile(t, filepath.Join(dir, "handlers.go")))
+}
+
+// The constants of an external test package, in the directory of the package it tests, are
+// not the package's: a key is resolved with the constants of its own package.
+func Test_MigrateMiddlewareLocals_ConstantOfTestPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"keys.go": `package app
+
+const key = "app-key"
+`,
+		"keys_test.go": `package app_test
+
+const key = "test-key"
+`,
+		"main.go": `package app
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v2/middleware/requestid"
+)
+
+func setup(app *fiber.App) {
+	app.Use(requestid.New(requestid.Config{ContextKey: key}))
+}
+
+func handler(c fiber.Ctx) error {
+	return c.JSON(fiber.Map{"rid": c.Locals("app-key")})
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&buf), dir, nil, nil))
+
+	assert.Contains(t, readFile(t, filepath.Join(dir, "main.go")), `fiber.Map{"rid": requestid.FromContext(c)}`)
 }

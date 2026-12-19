@@ -2,6 +2,7 @@ package v3
 
 import (
 	"fmt"
+	"go/ast"
 	"regexp"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 
 func MigrateParserMethods(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
+		content = migrateAllParams(content)
 		orig := content
 		re := regexp.MustCompile(`\.(AllParams|BodyParser|CookieParser|ParamsParser|QueryParser)\(`)
 		matches := re.FindAllStringSubmatchIndex(content, -1)
@@ -87,4 +89,53 @@ func MigrateParserMethods(cmd *cobra.Command, cwd string, _, _ *semver.Version) 
 
 	cmd.Println("Migrating parser methods")
 	return nil
+}
+
+// migrateAllParams turns c.AllParams(), which returned the params of the route in a map,
+// into a function literal that builds the map: v3 has no method that returns it.
+func migrateAllParams(content string) string {
+	if !strings.Contains(content, ".AllParams()") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 0 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "AllParams" {
+			return true
+		}
+		ident := GetBaseIdent(sel.X)
+		if ident == nil || !isFiberCtx(content, ident.Name) {
+			return true
+		}
+		ctx := src.text(sel.X)
+		params := unusedName(ctx, "params", "all", "values")
+		name := unusedName(ctx, "name", "key", "param")
+		indent := src.lineIndent(call)
+		src.replace(call, fmt.Sprintf("func() map[string]string {\n"+
+			"%[1]s\t%[2]s := make(map[string]string, len(%[3]s.Route().Params))\n"+
+			"%[1]s\tfor _, %[4]s := range %[3]s.Route().Params {\n"+
+			"%[1]s\t\t%[2]s[%[4]s] = %[3]s.Params(%[4]s)\n"+
+			"%[1]s\t}\n"+
+			"%[1]s\treturn %[2]s\n"+
+			"%[1]s}()", indent, params, ctx, name))
+		return false
+	})
+	return src.apply()
+}
+
+// unusedName returns the first of names that is no identifier of text.
+func unusedName(text string, names ...string) string {
+	for _, name := range names {
+		if !regexp.MustCompile(`\b` + name + `\b`).MatchString(text) {
+			return name
+		}
+	}
+	return names[len(names)-1] + "_"
 }

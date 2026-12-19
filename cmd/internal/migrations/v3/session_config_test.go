@@ -155,6 +155,10 @@ var _ = session.New(session.Config{
 	assert.Contains(t, content, "// TODO: migrate KeyLookup: unknown:session_id")
 	assert.NotContains(t, content, "Extractor")
 	assert.Contains(t, buf.String(), "Migrating session KeyLookup config")
+
+	// a second run leaves the config to the note
+	require.NoError(t, v3.MigrateSessionExtractor(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 func Test_MigrateSessionConfig_KeyLookup_Func(t *testing.T) {
@@ -181,6 +185,10 @@ var _ = session.New(session.Config{
 	assert.Contains(t, content, "// TODO: migrate KeyLookup: strings.Join([]string{\"cookie\", \"session_id\"}, \":\")")
 	assert.NotContains(t, content, "Extractor")
 	assert.Contains(t, buf.String(), "Migrating session KeyLookup config")
+
+	// a second run leaves the config to the note
+	require.NoError(t, v3.MigrateSessionExtractor(cmd, dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
 }
 
 func Test_MigrateSessionExtractor_IgnoresOtherConfigs(t *testing.T) {
