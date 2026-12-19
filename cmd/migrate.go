@@ -1,20 +1,14 @@
 package cmd
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
-	"golang.org/x/mod/module"
 
 	"github.com/gofiber/cli/cmd/internal"
 	"github.com/gofiber/cli/cmd/internal/migrations"
@@ -111,8 +105,9 @@ func migrateRunE(cmd *cobra.Command, opts MigrateOptions) error {
 	}
 	opts.TargetVersionS = strings.TrimPrefix(opts.TargetVersionS, "v")
 	// Resolve partial/wildcard versions (e.g. "3", "3.*", "3.1", "3.1.x") to the
-	// latest matching release from GitHub. Skip when a target hash is provided so
-	// the pseudo-version base is derived directly from the user-specified version.
+	// latest matching release from GitHub. Skip when a target hash is provided: the
+	// target names only the major of the module, whose version of the commit the
+	// Go module proxy gives.
 	if opts.TargetHash == "" {
 		if constraint, parseErr := partialVersionConstraint(opts.TargetVersionS); parseErr == nil {
 			resolved, resolveErr := LatestFiberVersionForConstraint(constraint)
@@ -128,10 +123,13 @@ func migrateRunE(cmd *cobra.Command, opts MigrateOptions) error {
 	}
 	targetVersion := baseVersion
 	if opts.TargetHash != "" {
-		pv, err := pseudoVersionFromHash("gofiber/fiber", baseVersion, opts.TargetHash)
+		// the version that the Go module proxy gives the commit, of the major of the target
+		path := fiberModulePath(baseVersion.Major())
+		v, err := commitVersion(path, opts.TargetHash)
 		if err != nil {
-			return fmt.Errorf("pseudo version: %w", err)
+			return fmt.Errorf("pseudo version of commit %s of %s: %w", opts.TargetHash, path, err)
 		}
+		pv := strings.TrimPrefix(v, "v")
 		opts.TargetVersionS = pv
 		targetVersion, err = semver.NewVersion(pv)
 		if err != nil {
@@ -204,60 +202,12 @@ func migrateRunE(cmd *cobra.Command, opts MigrateOptions) error {
 	return nil
 }
 
-func pseudoVersionFromHash(repo string, base *semver.Version, hash string) (string, error) {
-	url := "https://api.github.com/repos/" + repo + "/commits/" + hash
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	headers := map[string]string{"User-Agent": "fiber-cli"}
-	b, status, err := cachedGET(ctx, url, headers)
-	if err != nil {
-		return "", fmt.Errorf("http request failed: %w", err)
+// fiberModulePath returns the path of the module of Fiber of a major version.
+func fiberModulePath(major uint64) string {
+	if major < 2 {
+		return "github.com/gofiber/fiber"
 	}
-	if status != http.StatusOK {
-		msg := b
-		if len(msg) == 0 {
-			msg = []byte(http.StatusText(status))
-		}
-		return "", fmt.Errorf("http request failed: %s", strings.TrimSpace(string(msg)))
-	}
-
-	var data struct {
-		Commit struct {
-			Committer struct {
-				Date *time.Time `json:"date"`
-			} `json:"committer"`
-			Author struct {
-				Date *time.Time `json:"date"`
-			} `json:"author"`
-		} `json:"commit"`
-		SHA string `json:"sha"`
-	}
-	if err := json.Unmarshal(b, &data); err != nil {
-		return "", fmt.Errorf("decode response: %w", err)
-	}
-
-	var commitTime time.Time
-	switch {
-	case data.Commit.Committer.Date != nil && !data.Commit.Committer.Date.IsZero():
-		commitTime = *data.Commit.Committer.Date
-	case data.Commit.Author.Date != nil && !data.Commit.Author.Date.IsZero():
-		commitTime = *data.Commit.Author.Date
-	default:
-		return "", errors.New("commit date not found")
-	}
-
-	commitTime = commitTime.UTC().Truncate(time.Second)
-
-	short := data.SHA
-	if short == "" {
-		short = hash
-	}
-	if len(short) > 12 {
-		short = short[:12]
-	}
-	pv := module.PseudoVersion("v"+strconv.FormatUint(base.Major(), 10), "v"+base.String(), commitTime, short)
-	return strings.TrimPrefix(pv, "v"), nil
+	return "github.com/gofiber/fiber/v" + strconv.FormatUint(major, 10)
 }
 
 // partialVersionConstraint builds a semver constraint for partial or wildcard version strings such as

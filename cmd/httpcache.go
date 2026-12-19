@@ -99,8 +99,8 @@ func writeToFile(url string, body []byte) {
 }
 
 // cachedGET performs an HTTP GET request and caches successful responses.
-// Headers may be nil. Only responses with status 200 are cached.
-func cachedGET(ctx context.Context, url string, headers map[string]string) (body []byte, status int, err error) {
+// Only responses with status 200 are cached.
+func cachedGET(ctx context.Context, url string) (body []byte, status int, err error) {
 	cacheMu.RLock()
 	if b, ok := responseCache[url]; ok {
 		cacheMu.RUnlock()
@@ -123,9 +123,6 @@ func cachedGET(ctx context.Context, url string, headers map[string]string) (body
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("create request: %w", err)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
 	}
 
 	client := &http.Client{}

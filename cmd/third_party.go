@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	mmsemver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/modfile"
 	modpath "golang.org/x/mod/module"
@@ -34,11 +33,7 @@ var (
 
 const vendorDir = "vendor"
 
-const (
-	contribModulePrefix = "github.com/gofiber/contrib/v3/"
-	// contribRepo is the repository of contrib on GitHub, the modules for v3 included
-	contribRepo = "gofiber/contrib"
-)
+const contribModulePrefix = "github.com/gofiber/contrib/v3/"
 
 func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 	modules, err := findContribModules(cwd)
@@ -88,19 +83,19 @@ func refreshContrib(cmd *cobra.Command, cwd, hash string) (bool, error) {
 				continue
 			}
 			seenModules[targetModule] = struct{}{}
+			// the major of the latest release names the module at the commit
 			latest := latestContribVersionFn(targetModule)
 			if latest == "" {
 				continue
 			}
-			base, err := mmsemver.NewVersion(strings.TrimPrefix(latest, "v"))
+			path := contribModulePrefix + targetModule + majorPath(majorFromVersion(latest))
+			v, err := commitVersion(path, hash)
 			if err != nil {
-				return false, fmt.Errorf("parse version: %w", err)
+				// the commit does not hold the module at this major, as when it moved to another
+				cmd.Printf("Could not pin %s to commit %s: %v; it stays as the project requires it\n", path, hash, err)
+				continue
 			}
-			pv, err := pseudoVersionFromHash(contribRepo, base, hash)
-			if err != nil {
-				return false, fmt.Errorf("pseudo version: %w", err)
-			}
-			versions[targetModule] = "v" + strings.TrimPrefix(pv, "v")
+			versions[targetModule] = v
 			explicit[targetModule] = true
 		}
 	}
@@ -191,7 +186,7 @@ func latestContribVersion(module string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	url := fmt.Sprintf("https://proxy.golang.org/%s%s/@latest", contribModulePrefix, module)
-	b, status, err := cachedGET(ctx, url, nil)
+	b, status, err := cachedGET(ctx, url)
 	if err != nil || status != 200 {
 		return ""
 	}
@@ -223,7 +218,7 @@ func majorPath(major string) string {
 // refreshThirdParty moves the modules of a repository of gofiber that the project uses, at the
 // majors it uses, to their latest releases: those of resolvableFn, which also returns lines that
 // tell of the newer releases it skipped, when there is one, or else those of latestFn. A pinned
-// commit goes in as it is, as a pseudo-version that builds on the release of latestFn.
+// commit goes in as it is, as the version that the Go module proxy gives it.
 func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string,
 	latestFn func(string, string) string, resolvableFn func(string, string) (string, []string),
 ) (bool, error) {
@@ -239,19 +234,17 @@ func refreshThirdParty(cmd *cobra.Command, cwd, hash, repo, label string,
 	for _, mod := range slices.Sorted(maps.Keys(modules)) {
 		major := modules[mod]
 		if hash != "" {
-			latest := latestFn(mod, major)
-			if latest == "" {
+			path := "github.com/gofiber/" + repo + "/" + mod
+			if major != "" {
+				path += "/" + major
+			}
+			v, err := commitVersion(path, hash)
+			if err != nil {
+				// the commit does not hold the module at this major, as when it moved to another
+				cmd.Printf("Could not pin %s to commit %s: %v; it stays as the project requires it\n", path, hash, err)
 				continue
 			}
-			base, err := mmsemver.NewVersion(strings.TrimPrefix(latest, "v"))
-			if err != nil {
-				return false, fmt.Errorf("parse version: %w", err)
-			}
-			pv, err := pseudoVersionFromHash("gofiber/"+repo, base, hash)
-			if err != nil {
-				return false, fmt.Errorf("pseudo version: %w", err)
-			}
-			versions[mod] = "v" + strings.TrimPrefix(pv, "v")
+			versions[mod] = v
 			continue
 		}
 
@@ -522,6 +515,34 @@ func moduleReleases(path string) ([]string, error) {
 	return releases, nil
 }
 
+// commitVersion returns the version that the Go module proxy gives commit hash of the module at
+// path: the release the commit is, or the pseudo-version that go writes for it, which builds on
+// the newest release that the commit follows. A pseudo-version built on a release that the commit
+// does not follow is one go refuses.
+func commitVersion(path, hash string) (string, error) {
+	b, status, err := proxyGET(path, hash, ".info")
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		msg := strings.TrimSpace(string(b))
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
+		return "", errors.New(msg)
+	}
+	var info struct {
+		Version string `json:"Version"` //nolint:tagliatelle // field name defined by proxy
+	}
+	if err := json.Unmarshal(b, &info); err != nil {
+		return "", fmt.Errorf("decode the version: %w", err)
+	}
+	if !semver.IsValid(info.Version) {
+		return "", errors.New("the Go module proxy gave no version")
+	}
+	return info.Version, nil
+}
+
 // proxyGET asks the Go module proxy for the file of the module at path: the list of its
 // versions, with an empty version, or the .info or .mod of a version.
 func proxyGET(path, version, file string) ([]byte, int, error) {
@@ -546,7 +567,7 @@ func proxyGET(path, version, file string) ([]byte, int, error) {
 			time.Sleep(time.Duration(attempt) * proxyRetryDelay)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		body, status, err := cachedGET(ctx, url, nil)
+		body, status, err := cachedGET(ctx, url)
 		cancel()
 		switch {
 		case err != nil:
@@ -607,7 +628,7 @@ func latestThirdPartyVersion(repo, module, major string) string {
 		url += "/" + major
 	}
 	url += "/@latest"
-	b, status, err := cachedGET(ctx, url, nil)
+	b, status, err := cachedGET(ctx, url)
 	if err != nil || status != 200 {
 		return ""
 	}

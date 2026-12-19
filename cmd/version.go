@@ -119,7 +119,7 @@ func LatestFiberVersionForConstraint(constraint *semver.Constraints) (string, er
 
 	for page := 1; page <= 10; page++ {
 		url := fmt.Sprintf("https://api.github.com/repos/gofiber/fiber/releases?per_page=100&page=%d", page)
-		b, status, err := cachedGET(ctx, url, nil)
+		b, status, err := cachedGET(ctx, url)
 		if err != nil {
 			return "", fmt.Errorf("http request failed: %w", err)
 		}
@@ -162,7 +162,7 @@ func latestVersionByURL(url string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	b, status, err := cachedGET(ctx, url, nil)
+	b, status, err := cachedGET(ctx, url)
 	if err != nil {
 		return "", fmt.Errorf("http request failed: %w", err)
 	}
