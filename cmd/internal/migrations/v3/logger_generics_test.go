@@ -118,8 +118,9 @@ func main() {
 	assert.NotContains(t, buf.String(), "Migrating logger generics")
 }
 
-// v3 has no ControlLogger: the interface that holds SetLevel and SetOutput is the
-// ConfigurableLogger of the logger's type.
+// v3 has no ControlLogger, and its ConfigurableLogger also asks for a method Logger: a
+// ControlLogger is the interface of its two methods, which a type of the app that has only
+// them implements too.
 func Test_MigrateLoggerGenerics_ControlLogger(t *testing.T) {
 	t.Parallel()
 
@@ -132,9 +133,16 @@ import (
 	"github.com/gofiber/fiber/v3/log"
 )
 
+type quiet struct{}
+
+func (quiet) SetLevel(log.Level)  {}
+func (quiet) SetOutput(io.Writer) {}
+
 func main() {
 	var cl log.ControlLogger = log.DefaultLogger()
-	cl.SetOutput(io.Discard)
+	cl.SetLevel(log.LevelInfo)
+	var q log.ControlLogger = quiet{}
+	_ = q
 }
 `)
 
@@ -142,8 +150,32 @@ func main() {
 	cmd := newCmd(&buf)
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
 
-	content := readFile(t, file)
-	assert.Contains(t, content, "\tvar cl log.ConfigurableLogger[any] = log.DefaultLogger[any]()\n")
+	assert.Equal(t, `package main
+
+import (
+	"io"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+type quiet struct{}
+
+func (quiet) SetLevel(log.Level)  {}
+func (quiet) SetOutput(io.Writer) {}
+
+func main() {
+	var cl interface {
+		SetLevel(log.Level)
+		SetOutput(io.Writer)
+	} = log.DefaultLogger[any]()
+	cl.SetLevel(log.LevelInfo)
+	var q interface {
+		SetLevel(log.Level)
+		SetOutput(io.Writer)
+	} = quiet{}
+	_ = q
+}
+`, readFile(t, file))
 	assert.Contains(t, buf.String(), "Migrating logger generics")
 }
 
