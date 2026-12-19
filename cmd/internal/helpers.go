@@ -108,6 +108,12 @@ func DrainSkippedFiles(root string) []SkippedFile {
 // as it was, the walk goes on with the other files, and DrainSkippedFiles names
 // the file.
 func ChangeFileContent(cwd string, processorFn FileProcessor) (bool, error) {
+	return ChangeFileContentWithPath(cwd, func(_, content string) string { return processorFn(content) })
+}
+
+// ChangeFileContentWithPath is ChangeFileContent for a processor that also needs to know
+// which file it is given: the path of the file relative to cwd.
+func ChangeFileContentWithPath(cwd string, processorFn func(rel, content string) string) (bool, error) {
 	changed := false
 	err := filepath.Walk(cwd, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -143,7 +149,7 @@ func ChangeFileContent(cwd string, processorFn FileProcessor) (bool, error) {
 			return fmt.Errorf("read file %s: %w", path, err)
 		}
 
-		processed := processorFn(string(fileContent))
+		processed := processorFn(rel, string(fileContent))
 		if processed != string(fileContent) {
 			fixed, err := imports.Process(path, []byte(processed), nil)
 			if err != nil {
