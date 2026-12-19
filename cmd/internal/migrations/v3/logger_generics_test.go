@@ -289,8 +289,8 @@ func (l *T) Logger() any { return l }
 }
 
 // A logger whose type has a field named Logger, as one that embeds the *log.Logger of the
-// standard library, in any file of its package, cannot have the method Logger: its WithContext
-// takes an any, and gets a note.
+// standard library, in any file of its package, cannot have the method Logger: an adapter that
+// embeds it has the method, and stands for it where it is an AllLogger.
 func Test_MigrateLoggerGenerics_CustomLoggerLoggerField(t *testing.T) {
 	t.Parallel()
 
@@ -307,11 +307,18 @@ type myLogger struct {
 
 import (
 	"context"
+	stdlog "log"
 
 	"github.com/gofiber/fiber/v3/log"
 )
 
 func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return nil }
+
+func setup() {
+	var l log.AllLogger = &myLogger{stdlog.Default()}
+	log.SetLogger(l)
+	log.SetLogger(&myLogger{stdlog.Default()})
+}
 `)
 
 	var buf bytes.Buffer
@@ -319,9 +326,17 @@ func (l *myLogger) WithContext(ctx context.Context) log.CommonLogger { return ni
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, "// TODO: the AllLogger of v3 needs a method Logger(), which the field Logger of myLogger rules out: rename the field, then add func (l *myLogger) Logger() any { return l }\n"+
-		"func (l *myLogger) WithContext(ctx any) log.CommonLogger { return nil }\n")
-	assert.NotContains(t, content, "\nfunc (l *myLogger) Logger()")
+	assert.Contains(t, content, `func (l *myLogger) WithContext(ctx any) log.CommonLogger { return nil }
+
+// myLoggerV3 is a myLogger as an AllLogger of v3, whose method Logger the field Logger of myLogger rules out.
+type myLoggerV3 struct{ *myLogger }
+
+// Logger returns the logger, for the AllLogger of v3.
+func (l myLoggerV3) Logger() any { return l.myLogger }
+`)
+	assert.Contains(t, content, "\tvar l log.AllLogger[any] = myLoggerV3{&myLogger{stdlog.Default()}}\n")
+	assert.Contains(t, content, "\tlog.SetLogger[any](myLoggerV3{&myLogger{stdlog.Default()}})\n")
+	assert.NotContains(t, content, "TODO")
 
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
