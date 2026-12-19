@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -236,7 +237,7 @@ import "github.com/gofiber/fiber/v3"
 
 func upload(path string) error {
 	a := fiber.Post("https://example.com/upload")
-	a.SendFile(path, "file")
+	a.Host("uploads.internal")
 	_, _, errs := a.Bytes()
 	if len(errs) > 0 {
 		return errs[0]
@@ -259,7 +260,7 @@ import "github.com/gofiber/fiber/v3"
 func upload(path string) error {
 	// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)
 	a := fiber.Post("https://example.com/upload")
-	a.SendFile(path, "file")
+	a.Host("uploads.internal")
 	_, _, errs := a.Bytes()
 	if len(errs) > 0 {
 		return errs[0]
@@ -337,6 +338,103 @@ func search() []error {
 	a.Client().Debug()
 	_, _, errs := func() (int, []byte, []error) {
 `)
+}
+
+// Options of v2 with an exact counterpart in v3: the form of Form, which v2 sent as a raw body
+// of the form type, the files of SendFile and SendFiles, the boundary, and the headers given as
+// bytes. The Args, Request and Response of v2 were those of fasthttp.
+func Test_MigrateClientUsage_ExactEquivalents(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func form(url string) []error {
+	args := fiber.AcquireArgs()
+	defer fiber.ReleaseArgs(args)
+	args.Set("name", "ada")
+	a := fiber.Post(url)
+	a.Form(args)
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func files(url, path string) []error {
+	a := fiber.Post(url)
+	a.Boundary("myBoundary")
+	a.SendFile(path)
+	a.SendFile(path, "upload")
+	a.SendFiles(path, "a", path)
+	a.MultipartForm(nil)
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+// v2 sends no file without a multipart form after it
+func unsent(url, path string) []error {
+	a := fiber.Post(url)
+	a.SendFile(path)
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func headers(url string, key, value []byte) []error {
+	a := fiber.Get(url)
+	a.SetBytesK([]byte("X-A"), "1")
+	a.SetBytesV("X-B", []byte("2"))
+	a.SetBytesKV([]byte("X-C"), []byte("3"))
+	a.AddBytesKV(key, value)
+	a.UserAgentBytes([]byte("bot"))
+	_, _, errs := a.Bytes()
+	return errs
+}
+
+func response() {
+	resp := fiber.AcquireResponse()
+	defer fiber.ReleaseResponse(resp)
+	var _ *fiber.Request
+	var _ fiber.RetryIfFunc
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateClientUsage(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `	args := fasthttp.AcquireArgs()
+	defer fasthttp.ReleaseArgs(args)
+	args.Set("name", "ada")
+	a := client.New().R().SetMethod("POST").SetURL(url)
+	a.SetHeader("Content-Type", "application/x-www-form-urlencoded").SetRawBody(args.QueryString())
+`)
+	assert.Contains(t, content, `	a := client.New().R().SetMethod("POST").SetURL(url)
+	a.SetBoundary("myBoundary")
+	a.AddFiles(client.AcquireFile(client.SetFilePath(path)))
+	a.AddFiles(client.AcquireFile(client.SetFilePath(path), client.SetFileFieldName("upload")))
+	a.AddFiles(client.AcquireFile(client.SetFilePath(path), client.SetFileFieldName("a")), client.AcquireFile(client.SetFilePath(path)))
+	_, _, errs := func() (int, []byte, []error) {
+`)
+	assert.Contains(t, content, `func unsent(url, path string) []error {
+	// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)
+	a := fiber.Post(url)
+	a.SendFile(path)
+`)
+	assert.Contains(t, content, `	a := client.New().R().SetMethod("GET").SetURL(url)
+	a.SetHeader("X-A", "1")
+	a.SetHeader("X-B", "2")
+	a.SetHeader("X-C", "3")
+	a.AddHeader(string(key), string(value))
+	a.SetUserAgent("bot")
+`)
+	assert.Contains(t, content, `	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	var _ *fasthttp.Request
+	var _ fasthttp.RetryIfFunc
+`)
+	assert.Contains(t, content, "\t\"github.com/valyala/fasthttp\"\n")
+	assert.Equal(t, 1, strings.Count(content, "TODO"))
 }
 
 // A file that already has a name client keeps it: the package is imported under another

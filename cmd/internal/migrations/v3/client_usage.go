@@ -23,13 +23,23 @@ const (
 	timeoutNote = "// TODO: v3 reports a timeout as client.ErrTimeoutOrCancel; v2 reported fasthttp.ErrTimeout"
 
 	clientV3Path = "github.com/gofiber/fiber/v3/client"
+	// agentRequest is the Request of an agent of v2, and the name of its type
+	agentRequest = "Request"
 	// clientNote is put above the code of the client of v2 that the migration leaves.
 	clientNote = `// TODO: migrate this use of the client of v2 to the client package by hand (see "Client package" in the v3 migration guide)`
 )
 
 var (
 	// clientHint matches what a file that uses the client of v2 holds.
-	clientHint = regexp.MustCompile(`\.(?:AcquireAgent|ReleaseAgent|Agent|AcquireClient|Client|Args|FormFile|AcquireArgs|AcquireFormFile|AcquireResponse|Get|Head|Post|Put|Patch|Delete)\b`)
+	clientHint = regexp.MustCompile(`\.(?:AcquireAgent|ReleaseAgent|Agent|AcquireClient|ReleaseClient|Client|Args|FormFile|AcquireArgs|ReleaseArgs|AcquireFormFile|ReleaseFormFile|AcquireResponse|ReleaseResponse|Request|Response|RetryIfFunc|Get|Head|Post|Put|Patch|Delete)\b`)
+
+	// fasthttpAliases are the names of the client of v2 that were those of fasthttp, under which
+	// they move to fasthttp.
+	fasthttpAliases = map[string]bool{
+		"Args": true, agentRequest: true, "Response": true, "RetryIfFunc": true,
+		"AcquireArgs": true, "ReleaseArgs": true, "AcquireResponse": true, "ReleaseResponse": true,
+	}
+	fasthttpPath = regexp.MustCompile(`^github\.com/valyala/fasthttp$`)
 
 	// agentMethods are the functions of v2's package that made an agent for one method.
 	agentMethods = map[string]string{
@@ -39,7 +49,7 @@ var (
 	// v2ClientIdents are the names of the client of v2 in the package of Fiber, which v3
 	// does not have: a reference to one that is left after the migration is given a note.
 	v2ClientIdents = map[string]bool{
-		"Agent": true, "Client": true, "Args": true, "FormFile": true, "Request": true, "Response": true,
+		"Agent": true, "Client": true, "Args": true, "FormFile": true, agentRequest: true, "Response": true,
 		"RetryIfFunc": true, "AcquireAgent": true, "ReleaseAgent": true, "AcquireClient": true,
 		"ReleaseClient": true, "AcquireArgs": true, "ReleaseArgs": true, "AcquireFormFile": true,
 		"ReleaseFormFile": true, "AcquireResponse": true, "ReleaseResponse": true,
@@ -124,9 +134,9 @@ func migrateClientContent(content string) (string, bool) {
 		// The first run learns what the agent is given, which the second one needs: v3
 		// overrides an Accept header for a JSON body, and v2 sent a Content-Type of its own
 		// with a body that had none.
-		probe := &agentTx{m: m, av: av}
+		probe := &agentTx{m: m, av: av, probing: true}
 		ok := probe.run()
-		tx := &agentTx{m: m, av: av, octetStream: probe.sawRawBody && !probe.sawContentType}
+		tx := &agentTx{m: m, av: av, octetStream: probe.sawRawBody && !probe.sawContentType, multipart: probe.sawMultipart}
 		if ok && (!probe.sawJSON || !probe.sawAccept) && tx.run() {
 			src.edits = append(src.edits, tx.edits...)
 			tx.commitNotes()
@@ -310,8 +320,14 @@ type agentTx struct {
 	edits []textEdit
 
 	results int
+	// probing is the first run, which learns what the agent is given
+	probing bool
 	// what the agent is given: its options decide each other's migration
-	sawJSON, sawAccept, sawContentType, sawRawBody bool
+	sawJSON, sawAccept, sawContentType, sawRawBody, sawMultipart bool
+	// multipart is set when the agent writes a multipart form, which the files given before
+	// it go in; files counts them, and multipartDone is set once it is written
+	multipart, multipartDone bool
+	files                    int
 	// octetStream sets the Content-Type v2 sent with a body that had none
 	octetStream bool
 	base64      bool
@@ -442,7 +458,7 @@ func (tx *agentTx) use(u *ast.Ident) bool {
 	}
 
 	switch {
-	case elems[0].name == "Request" && len(elems[0].call.Args) == 0:
+	case elems[0].name == agentRequest && len(elems[0].call.Args) == 0:
 		if len(elems) == 1 {
 			// req := a.Request(): req is the request too.
 			assign, ok := parent.(*ast.AssignStmt)
@@ -737,6 +753,77 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 	case (e.name == "BodyString" || e.name == "SetBodyString") && n == 1:
 		tx.sawRawBody = true
 		return levelRequest, ".SetRawBody([]byte(" + text(0) + "))" + tx.octetStreamHeader(), true
+	case e.name == "Form" && n == 1:
+		// v2 sent the form as a raw body of the form type
+		tx.sawContentType = true
+		form := `.SetHeader("Content-Type", "application/x-www-form-urlencoded")`
+		if id, ok := args[0].(*ast.Ident); ok && id.Name == identNil {
+			return levelRequest, form, true
+		}
+		return levelRequest, form + ".SetRawBody(" + tx.operand(args[0]) + ".QueryString())", true
+	case (e.name == "SendFile" && (n == 1 || n == 2)) || (e.name == "SendFiles" && n > 0):
+		// v2 sends a file in the multipart form that MultipartForm writes after it, and no
+		// other: v3 sends every file
+		if !tx.probing && (!tx.multipart || tx.multipartDone) {
+			return 0, "", false
+		}
+		files := make([]string, 0, (n+1)/2)
+		if e.name == "SendFile" {
+			files = append(files, tx.file(args...))
+		} else {
+			for i := 0; i < n; i += 2 {
+				files = append(files, tx.file(args[i:min(i+2, n)]...))
+			}
+		}
+		tx.files += len(files)
+		return levelRequest, ".AddFiles(" + strings.Join(files, ", ") + ")", true
+	case e.name == "MultipartForm" && n == 1:
+		// a multipart form of the files given before it, with no fields, is the body v3 sends
+		// for files
+		if id, ok := args[0].(*ast.Ident); !ok || id.Name != identNil {
+			return 0, "", false
+		}
+		tx.sawMultipart = true
+		if !tx.probing && (tx.files == 0 || tx.multipartDone) {
+			return 0, "", false
+		}
+		tx.multipartDone = true
+		return levelRequest, "", true
+	case e.name == "Boundary" && n == 1:
+		// v2 writes a multipart form with the boundary it has then
+		if !tx.probing && tx.multipartDone {
+			return 0, "", false
+		}
+		return levelRequest, ".SetBoundary(" + text(0) + ")", true
+	case strings.Contains(e.name, "Bytes") && n == 2 && slices.Contains([]string{"SetBytesK", "SetBytesV", "SetBytesKV", "AddBytesK", "AddBytesV", "AddBytesKV"}, e.name):
+		setter := "SetHeader"
+		if strings.HasPrefix(e.name, "Add") {
+			setter = "AddHeader"
+		}
+		value := text(1)
+		if strings.HasSuffix(e.name, "V") {
+			value = tx.bytesString(args[1])
+		}
+		if strings.HasSuffix(e.name, "K") || strings.HasSuffix(e.name, "KV") {
+			if lit := byteLiteral(args[0]); lit != nil {
+				return levelRequest, tx.header(setter, lit, value), true
+			}
+			// a header named by a variable may be either
+			tx.sawAccept, tx.sawContentType = true, true
+			return levelRequest, "." + setter + "(" + tx.bytesString(args[0]) + ", " + value + ")", true
+		}
+		return levelRequest, tx.header(setter, args[0], value), true
+	case e.name == "UserAgentBytes" && n == 1:
+		return levelRequest, ".SetUserAgent(" + tx.bytesString(args[0]) + ")", true
+	case e.name == "RefererBytes" && n == 1:
+		return levelRequest, ".SetReferer(" + tx.bytesString(args[0]) + ")", true
+	case e.name == "ContentTypeBytes" && n == 1:
+		tx.sawContentType = true
+		return levelRequest, `.SetHeader("Content-Type", ` + tx.bytesString(args[0]) + ")", true
+	case e.name == "CookieBytesK" && n == 2:
+		return levelRequest, ".SetCookie(" + tx.bytesString(args[0]) + ", " + text(1) + ")", true
+	case e.name == "CookieBytesKV" && n == 2:
+		return levelRequest, ".SetCookie(" + tx.bytesString(args[0]) + ", " + tx.bytesString(args[1]) + ")", true
 	case e.name == "ConnectionClose" && n == 0:
 		return levelRequest, `.SetHeader("Connection", "close")`, true
 	case e.name == "Reuse" && n == 0:
@@ -754,6 +841,59 @@ func (tx *agentTx) option(e chainElem) (int, string, bool) {
 		return levelClient, ".SetJSONUnmarshal(" + text(0) + ")", true
 	}
 	return 0, "", false
+}
+
+// file returns a file of the client package for the path and the optional field name of a
+// file of SendFile or SendFiles of v2. v3 names a file without a field name as v2 did, after
+// its place in the request.
+func (tx *agentTx) file(args ...ast.Expr) string {
+	c := tx.m.client
+	f := c + ".AcquireFile(" + c + ".SetFilePath(" + tx.m.src.text(args[0]) + ")"
+	if len(args) > 1 {
+		if lit, ok := args[1].(*ast.BasicLit); !ok || lit.Value != `""` {
+			f += ", " + c + ".SetFileFieldName(" + tx.m.src.text(args[1]) + ")"
+		}
+	}
+	return f + ")"
+}
+
+// operand returns the text of e as the operand of a selector.
+func (tx *agentTx) operand(e ast.Expr) string {
+	switch e.(type) {
+	case *ast.Ident, *ast.SelectorExpr, *ast.CallExpr, *ast.IndexExpr, *ast.ParenExpr:
+		return tx.m.src.text(e)
+	default:
+		return "(" + tx.m.src.text(e) + ")"
+	}
+}
+
+// bytesString returns a string of the []byte e: the literal of a conversion of a literal, or a
+// conversion of e.
+func (tx *agentTx) bytesString(e ast.Expr) string {
+	if lit := byteLiteral(e); lit != nil {
+		return tx.m.src.text(lit)
+	}
+	return "string(" + tx.m.src.text(e) + ")"
+}
+
+// byteLiteral returns the string literal that e converts to a []byte, or nil.
+func byteLiteral(e ast.Expr) *ast.BasicLit {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return nil
+	}
+	arr, ok := call.Fun.(*ast.ArrayType)
+	if !ok || arr.Len != nil {
+		return nil
+	}
+	if elt, ok := arr.Elt.(*ast.Ident); !ok || elt.Name != "byte" {
+		return nil
+	}
+	lit, ok := call.Args[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return nil
+	}
+	return lit
 }
 
 // header returns the setter of a header: v3 writes User-Agent and Referer from settings of
@@ -874,8 +1014,9 @@ func (m *clientMigration) anonymousChains(handled map[*ast.CallExpr]bool) {
 	})
 }
 
-// noteClientLeftovers puts a note above each statement or declaration of content that still
-// names the client of v2, and reports whether it put one.
+// noteClientLeftovers moves the names of the client of v2 that were those of fasthttp to
+// fasthttp, puts a note above each statement or declaration of content that still names the
+// client of v2, and reports whether it put one.
 func noteClientLeftovers(content string) (string, bool) {
 	src, ok := parseForEdits(content)
 	if !ok {
@@ -885,11 +1026,20 @@ func noteClientLeftovers(content string) (string, bool) {
 	if fiber == "" {
 		return content, false
 	}
+	fasthttp, needFasthttp := src.importName(fasthttpPath), false
+	if fasthttp == "" {
+		fasthttp = "fasthttp"
+	}
 	parents := src.parents()
 	noted := map[ast.Node]bool{}
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)
 		if !ok || !v2ClientIdents[sel.Sel.Name] || !isPkgSelector(sel, fiber, sel.Sel.Name) {
+			return true
+		}
+		if fasthttpAliases[sel.Sel.Name] {
+			src.replace(sel.X, fasthttp)
+			needFasthttp = true
 			return true
 		}
 		if target := noteTarget(parents, sel); target != nil && !noted[target] {
@@ -899,7 +1049,10 @@ func noteClientLeftovers(content string) (string, bool) {
 		return true
 	})
 	out := src.apply()
-	return out, out != content
+	if needFasthttp && src.importName(fasthttpPath) == "" {
+		out = addImport(out, "github.com/valyala/fasthttp")
+	}
+	return out, len(noted) > 0
 }
 
 // noteTarget returns the statement of a block, or the declaration of the file, that holds n.
