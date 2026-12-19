@@ -111,3 +111,42 @@ require (
 `, readFile(t, filepath.Join(sub, "go.mod")))
 	assert.Equal(t, "Migrating Go packages\n", buf.String())
 }
+
+// Only the requirements of Fiber move to the target: an excluded release, commented or not,
+// stays as it was.
+func Test_MigrateGoPkgs_KeepsExclusions(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	goMod := `module example
+
+go 1.22
+
+require github.com/gofiber/fiber/v2 v2.52.16
+
+exclude (
+	github.com/gofiber/fiber/v2 v2.52.15 // broken release
+	github.com/gofiber/fiber/v2 v2.52.14
+)
+
+exclude github.com/gofiber/fiber/v2 v2.52.13
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, migrations.MigrateGoPkgs(newCmd(&buf), dir, nil, semver.MustParse("3.8.0")))
+
+	assert.Equal(t, `module example
+
+go 1.22
+
+require github.com/gofiber/fiber/v3 v3.8.0
+
+exclude (
+	github.com/gofiber/fiber/v2 v2.52.15 // broken release
+	github.com/gofiber/fiber/v2 v2.52.14
+)
+
+exclude github.com/gofiber/fiber/v2 v2.52.13
+`, readFile(t, filepath.Join(dir, "go.mod")))
+}

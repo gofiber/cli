@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
@@ -42,8 +43,8 @@ func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) er
 			return fmt.Errorf("read %s: %w", modFile, err)
 		}
 
-		// replace old version with new version in go.mod file
-		fileContentStr := pkgRegex.ReplaceAllString(
+		// replace old version with new version in the requirements of the go.mod file
+		fileContentStr := replaceRequirements(
 			string(fileContent),
 			"${1}${2}v"+strconv.FormatUint(target.Major(), 10)+"${4}v"+target.String()+"${6}${7}",
 		)
@@ -64,6 +65,33 @@ func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) er
 	cmd.Println("Migrating Go packages")
 
 	return nil
+}
+
+// replaceRequirements replaces the requirement of Fiber with repl, in a require directive or an
+// entry of a require block of goMod. An exclude, a replace or a retract of Fiber stays as it is.
+func replaceRequirements(goMod, repl string) string {
+	lines := strings.SplitAfter(goMod, "\n")
+	block := ""
+	for i, line := range lines {
+		code := strings.TrimSpace(line)
+		if j := strings.Index(code, "//"); j >= 0 {
+			code = strings.TrimSpace(code[:j])
+		}
+		fields := strings.Fields(code)
+		switch {
+		case block != "":
+			if code == ")" {
+				block = ""
+			} else if block == "require" {
+				lines[i] = pkgRegex.ReplaceAllString(line, repl)
+			}
+		case len(fields) == 2 && fields[1] == "(":
+			block = fields[0]
+		case len(fields) > 0 && fields[0] == "require":
+			lines[i] = pkgRegex.ReplaceAllString(line, repl)
+		}
+	}
+	return strings.Join(lines, "")
 }
 
 // goModFiles returns the go.mod of the project in cwd, which has to exist, followed
