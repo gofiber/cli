@@ -61,8 +61,9 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		reAllLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.AllLogger([^\\w\\[]|$)", aliasPattern))
 		reConfigurableLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.ConfigurableLogger([^\\w\\[]|$)", aliasPattern))
 		// v3 has no ControlLogger, and its ConfigurableLogger also asks for a method Logger:
-		// a ControlLogger is the interface of its two methods
-		reControlLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.ControlLogger([^\\w\\[]|$)", aliasPattern))
+		// a ControlLogger is the interface of its two methods. The name of the import starts
+		// a word, so that the ControlLogger of a package such as catalog stays.
+		reControlLogger := regexp.MustCompile(fmt.Sprintf("\\b(%s)\\.ControlLogger([^\\w\\[]|$)", aliasPattern))
 		reDefaultLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.DefaultLogger\\(\\)", aliasPattern))
 		reSetLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.SetLogger\\(", aliasPattern))
 		reLoggerToWriter := regexp.MustCompile(fmt.Sprintf("(%s)\\.LoggerToWriter\\(", aliasPattern))

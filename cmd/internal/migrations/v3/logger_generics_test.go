@@ -562,3 +562,31 @@ func (w *wrapped) WithContext(ctx context.Context) log.CommonLogger { return w }
 	assert.Equal(t, 1, strings.Count(content, ") Logger()"))
 	assert.NotContains(t, content, "TODO")
 }
+
+// Only a selector on the import of Fiber's log is a ControlLogger: the ControlLogger of a
+// package whose name ends like it, such as catalog, stays.
+func Test_MigrateLoggerGenerics_ControlLoggerOfOtherPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"example.com/app/catalog"
+
+	"github.com/gofiber/fiber/v3/log"
+)
+
+var (
+	_ catalog.ControlLogger
+	_ log.ControlLogger = log.DefaultLogger()
+)
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateLoggerGenerics(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t_ catalog.ControlLogger\n")
+	assert.Contains(t, content, "\t_ interface {\n\t\tSetLevel(log.Level)\n\t\tSetOutput(io.Writer)\n\t} = log.DefaultLogger[any]()\n")
+}
