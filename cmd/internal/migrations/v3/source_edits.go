@@ -26,9 +26,10 @@ const typeConfig = "Config"
 
 // The predeclared identifiers that migrations compare values with.
 const (
-	identTrue  = "true"
-	identFalse = "false"
-	identNil   = "nil"
+	identTrue   = "true"
+	identFalse  = "false"
+	identNil    = "nil"
+	identString = "string"
 )
 
 // The names of the packages that migrations add imports of.

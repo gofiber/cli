@@ -356,3 +356,167 @@ func setup(app *fiber.App, cfg healthcheck.Config) {
 }
 `, readFile(t, file))
 }
+
+// The handlers behind the healthcheck in a Use ran when it passed a request on; they stay
+// behind the routes of its probes. A Use with two healthchecks gets a note.
+func Test_MigrateHealthcheckConfig_HandlersBehind(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+	"github.com/gofiber/fiber/v3/middleware/logger"
+)
+
+func setup(app *fiber.App) {
+	app.Use(healthcheck.New(), logger.New())
+	app.Use("/ops", basicauth.New(), healthcheck.New(), logger.New())
+	app.Use(healthcheck.New(), healthcheck.New())
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateHealthcheckConfig(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+	"github.com/gofiber/fiber/v3/middleware/logger"
+)
+
+func setup(app *fiber.App) {
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
+	app.Use(logger.New())
+	app.Use("/ops", basicauth.New())
+	app.Get("/ops"+healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get("/ops"+healthcheck.ReadinessEndpoint, healthcheck.New())
+	app.Use("/ops", logger.New())
+	// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use
+	app.Use(healthcheck.New(), healthcheck.New())
+}
+`, readFile(t, file))
+}
+
+// The first argument of a Use is a path prefix only when the file shows it is a string: a
+// handler stays a handler, and an argument of a type the file does not show gets a note.
+func Test_MigrateHealthcheckConfig_UseFirstArgument(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+const opsPrefix = "/ops"
+
+var auth fiber.Handler
+
+type settings struct{ Prefix string }
+
+func check(c fiber.Ctx) error { return c.Next() }
+
+func setup(app *fiber.App, base string, prefixes []string, cfg settings) {
+	app.Use(auth, healthcheck.New())
+	app.Use(check, healthcheck.New())
+	app.Use(opsPrefix, healthcheck.New())
+	app.Use(base, healthcheck.New())
+	app.Use(prefixes, healthcheck.New())
+	app.Use(cfg.Prefix, healthcheck.New())
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateHealthcheckConfig(newCmd(&buf), dir, nil, nil))
+
+	note := "\t// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use\n"
+	assert.Equal(t, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+const opsPrefix = "/ops"
+
+var auth fiber.Handler
+
+type settings struct{ Prefix string }
+
+func check(c fiber.Ctx) error { return c.Next() }
+
+func setup(app *fiber.App, base string, prefixes []string, cfg settings) {
+	app.Use(auth)
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
+	app.Use(check)
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
+	app.Get(opsPrefix+healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(opsPrefix+healthcheck.ReadinessEndpoint, healthcheck.New())
+	app.Get(base+healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(base+healthcheck.ReadinessEndpoint, healthcheck.New())
+`+note+`	app.Use(prefixes, healthcheck.New())
+`+note+`	app.Use(cfg.Prefix, healthcheck.New())
+}
+`, readFile(t, file))
+}
+
+// A name the file assigns the result of a call is a prefix when the call gives a string, as
+// os.Getenv, a handler when it is a New of a package, and neither that the file shows
+// otherwise: such a Use gets a note.
+func Test_MigrateHealthcheckConfig_UseArgumentOfCall(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"os"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+	"github.com/gofiber/fiber/v3/middleware/logger"
+)
+
+type settings struct{}
+
+func (settings) Prefix() string { return "/ops" }
+
+func setup(app *fiber.App, cfg settings) {
+	base := os.Getenv("BASE")
+	app.Use(base, healthcheck.New())
+	log := logger.New()
+	app.Use(log, healthcheck.New())
+	prefix := cfg.Prefix()
+	app.Use(prefix, healthcheck.New())
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateHealthcheckConfig(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `
+	base := os.Getenv("BASE")
+	app.Get(base+healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(base+healthcheck.ReadinessEndpoint, healthcheck.New())
+	log := logger.New()
+	app.Use(log)
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
+	prefix := cfg.Prefix()
+	// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use
+	app.Use(prefix, healthcheck.New())
+`)
+}
