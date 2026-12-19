@@ -536,7 +536,8 @@ func moduleReleases(path string) ([]string, error) {
 // the newest release that the commit follows. A pseudo-version built on a release that the commit
 // does not follow is one go refuses.
 func commitVersion(path, hash string) (string, error) {
-	b, status, err := proxyGET(path, hash, ".info")
+	// the proxy fetches a commit it has not seen from its repository, which takes a while
+	b, status, err := proxyGETWithin(path, hash, ".info", commitLookupTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -597,6 +598,11 @@ func (e notAtCommitError) Error() string { return string(e) }
 // proxyGET asks the Go module proxy for the file of the module at path: the list of its
 // versions, with an empty version, or the .info or .mod of a version.
 func proxyGET(path, version, file string) ([]byte, int, error) {
+	return proxyGETWithin(path, version, file, proxyTimeout)
+}
+
+// proxyGETWithin is proxyGET with the time each request has.
+func proxyGETWithin(path, version, file string, timeout time.Duration) ([]byte, int, error) {
 	escaped, err := modpath.EscapePath(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("escape %s: %w", path, err)
@@ -617,7 +623,7 @@ func proxyGET(path, version, file string) ([]byte, int, error) {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * proxyRetryDelay)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		body, status, err := cachedGET(ctx, url)
 		cancel()
 		switch {
@@ -633,10 +639,13 @@ func proxyGET(path, version, file string) ([]byte, int, error) {
 }
 
 // proxyAttempts is how many times proxyGET asks, and proxyRetryDelay how long it waits before
-// it asks again, longer each time.
+// it asks again, longer each time. proxyTimeout is the time a request has, and
+// commitLookupTimeout the time of one for a commit.
 const (
-	proxyAttempts   = 3
-	proxyRetryDelay = 200 * time.Millisecond
+	proxyAttempts       = 3
+	proxyRetryDelay     = 200 * time.Millisecond
+	proxyTimeout        = 10 * time.Second
+	commitLookupTimeout = time.Minute
 )
 
 func findThirdPartyModules(cwd, repo string) (map[string]string, error) {
