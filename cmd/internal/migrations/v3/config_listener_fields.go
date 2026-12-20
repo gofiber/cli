@@ -516,6 +516,7 @@ func analyzeListenerFile(rel, content string) *listenerFile {
 				apps++
 			}
 		}
+		c.bound = c.bound || apps > 0
 		if sites > 0 && apps > sites {
 			takers[""] = true
 		}

@@ -896,3 +896,34 @@ func newPointerApp() *fiber.App {
 	assert.Contains(t, content, "\t\t_ = quiet\n\t\treturn fiber.New(fiber.Config{})\n")
 	assert.Contains(t, content, "\t_ = prefork\n\treturn fiber.New(fiber.Config{})\n")
 }
+
+// A Listen of an app the file makes without listener settings is accounted for: it leaves the
+// config of another app without a note.
+func Test_MigrateConfigListenerFields_OtherAppMadeHere(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	app := fiber.New(fiber.Config{Prefork: true})
+	go startMetrics()
+	_ = app.Listen(":3000")
+}
+
+func startMetrics() {
+	m := fiber.New()
+	_ = m.Listen(":9090")
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.NotContains(t, content, "TODO")
+	assert.Contains(t, content, "\t_ = app.Listen(\":3000\", fiber.ListenConfig{EnablePrefork: true})\n")
+	assert.Contains(t, content, "\t_ = m.Listen(\":9090\")\n")
+}
