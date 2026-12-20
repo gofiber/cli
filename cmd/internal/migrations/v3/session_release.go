@@ -18,6 +18,9 @@ import (
 
 const releaseComment = "// Important: Manual cleanup required"
 
+// sessionReleaseNote takes the place of a defer for a session that outlives the function.
+const sessionReleaseNote = "// TODO: v3 puts a session back in the pool at %s.Release(): call it once the session is no longer used"
+
 // MigrateSessionRelease adds defer sess.Release() after store.Get() calls
 // when using the Store Pattern (legacy pattern).
 // This is required in v3 for manual session lifecycle management.
@@ -76,6 +79,9 @@ type releasePoint struct {
 	sessVar string // Session variable name
 	errVar  string // Error variable name
 	line    int    // Line number where Get/GetByID was called
+	// scopeEnd is the line of the closing brace of the block that holds the session
+	scopeEnd int
+	note     bool // the session outlives the defer: leave sessionReleaseNote instead
 }
 
 // addReleaseCallsWithTypes adds defer Release() statements for Store.Get() calls
@@ -98,7 +104,13 @@ func addReleaseCallsWithTypes(content string, packageStores map[string]bool) (st
 func findReleasePoints(file *ast.File, fset *token.FileSet, src string, packageStores map[string]bool) []releasePoint {
 	var points []releasePoint
 
+	var stack []ast.Node
 	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
 		assign, ok := n.(*ast.AssignStmt)
 		if !ok {
 			return true
@@ -146,18 +158,86 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string, packageS
 		}
 
 		pos := fset.Position(assign.Pos())
-
-		points = append(points, releasePoint{
+		p := releasePoint{
 			line:    pos.Line - 1,
 			sessVar: sessIdent.Name,
 			errVar:  errVarName,
 			indent:  "",
-		})
+		}
+		// A defer in the init of an if would only run in one of its branches.
+		if ifStmt, ok := stack[len(stack)-2].(*ast.IfStmt); ok && ifStmt.Init == assign {
+			p.note = true
+		}
+		scope := file.End()
+		for _, anc := range slices.Backward(stack[:len(stack)-1]) {
+			var body *ast.BlockStmt
+			switch anc := anc.(type) {
+			case *ast.BlockStmt:
+				if scope == file.End() {
+					scope = anc.Rbrace
+				}
+				continue
+			case *ast.FuncDecl:
+				body = anc.Body
+			case *ast.FuncLit:
+				body = anc.Body
+			default:
+				continue
+			}
+			p.note = p.note || sessionEscapes(body, sessIdent)
+			break
+		}
+		p.scopeEnd = fset.Position(scope).Line - 1
+		points = append(points, p)
 
 		return true
 	})
 
 	return points
+}
+
+// sessionEscapes reports whether body hands the session on beyond its own run: returns it,
+// assigns it, starts a goroutine with it, or returns or assigns a closure that uses it.
+func sessionEscapes(body *ast.BlockStmt, sess *ast.Ident) bool {
+	escapes := false
+	var stack []ast.Node
+	ast.Inspect(body, func(n ast.Node) bool {
+		if escapes {
+			return false
+		}
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+		id, ok := n.(*ast.Ident)
+		if !ok || id == sess || id.Name != sess.Name || id.Obj != sess.Obj {
+			return true
+		}
+		sel, ok := stack[len(stack)-2].(*ast.SelectorExpr)
+		used := !ok || sel.X != id // the session itself, not one of its methods or fields
+		for i := len(stack) - 2; i >= 0 && !escapes; i-- {
+			switch anc := stack[i].(type) {
+			case *ast.FuncLit:
+				used = true
+			case *ast.GoStmt:
+				escapes = true
+			case *ast.ReturnStmt:
+				escapes = used
+			case *ast.AssignStmt:
+				child := stack[i+1]
+				at := slices.IndexFunc(anc.Rhs, func(e ast.Expr) bool { return e == child })
+				escapes = used && anc.Tok != token.DEFINE && at >= 0 && !isBlankAt(anc.Lhs, at)
+			}
+		}
+		return true
+	})
+	return escapes
+}
+
+func isBlankAt(lhs []ast.Expr, i int) bool {
+	id, ok := lhs[min(i, len(lhs)-1)].(*ast.Ident)
+	return ok && id.Name == "_"
 }
 
 // isSessionStoreInFunction checks if the given variable name appears to be a session store
@@ -264,7 +344,12 @@ func insertDeferStatements(content string, points []releasePoint) string {
 			continue
 		}
 
-		if hasExistingRelease(lines, p.line, p.sessVar) {
+		if hasExistingRelease(lines, p.line, p.scopeEnd, p.sessVar) {
+			continue
+		}
+		if p.note {
+			note := p.indent + fmt.Sprintf(sessionReleaseNote, p.sessVar)
+			lines = append(lines[:p.line], append([]string{note}, lines[p.line:]...)...)
 			continue
 		}
 
@@ -295,12 +380,13 @@ func insertDeferStatements(content string, points []releasePoint) string {
 	return strings.Join(lines, "\n")
 }
 
-// hasExistingRelease checks if defer sess.Release() already exists for this session variable
-func hasExistingRelease(lines []string, startLine int, sessVar string) bool {
+// hasExistingRelease checks if defer sess.Release() already exists for this session variable,
+// from right above the call to the end of the block that holds it
+func hasExistingRelease(lines []string, startLine, scopeEnd int, sessVar string) bool {
 	releaseCall := sessVar + ".Release()"
 
 	searchStart := max(startLine-2, 0)
-	searchEnd := min(startLine+5, len(lines))
+	searchEnd := min(scopeEnd+1, len(lines))
 
 	for i := searchStart; i < searchEnd; i++ {
 		if strings.Contains(lines[i], releaseCall) {
