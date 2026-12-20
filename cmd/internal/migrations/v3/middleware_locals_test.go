@@ -686,3 +686,30 @@ func handler(c fiber.Ctx) error {
 
 	assert.Contains(t, readFile(t, filepath.Join(dir, "main.go")), `fiber.Map{"rid": requestid.FromContext(c)}`)
 }
+
+// A read in parentheses is still the asserted one, and a read kept in a variable stays an any,
+// which the app may assert later.
+func Test_MigrateMiddlewareLocals_ParensAndVariable(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v2"
+
+func handler(c fiber.Ctx) error {
+	id := (c.Locals("requestid")).(string)
+	rid := c.Locals("requestid")
+	_ = rid.(string)
+	_ = id
+	return nil
+}
+`)
+	writeMiddlewareSetup(t, dir)
+
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\tid := requestid.FromContext(c)\n")
+	assert.Contains(t, content, "\trid := any(requestid.FromContext(c))\n")
+}

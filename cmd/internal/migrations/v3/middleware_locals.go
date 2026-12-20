@@ -396,8 +396,23 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 	ctx := src.text(call.Fun.(*ast.SelectorExpr).X) //nolint:errcheck,forcetypeassert // localsRead checked it
 	read := fmt.Sprintf("%s.%s(%s)", name, lv.fn, ctx)
 
-	ta, ok := parents[call].(*ast.TypeAssertExpr)
+	var outer ast.Node = call
+	for p, ok := parents[outer].(*ast.ParenExpr); ok; p, ok = parents[outer].(*ast.ParenExpr) {
+		outer = p
+	}
+	ta, ok := parents[outer].(*ast.TypeAssertExpr)
 	if !ok {
+		// A variable the read declares stays an any, which the app may assert later.
+		switch p := parents[outer].(type) {
+		case *ast.AssignStmt:
+			if p.Tok == token.DEFINE {
+				read = "any(" + read + ")"
+			}
+		case *ast.ValueSpec:
+			if p.Type == nil {
+				read = "any(" + read + ")"
+			}
+		}
 		src.replace(call, read)
 		return
 	}
