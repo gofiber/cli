@@ -170,7 +170,7 @@ func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Ve
 	}
 	// The first walk only looks: what is done in a file depends on all of them.
 	if _, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
-		f := analyzeListenerFile(content)
+		f := analyzeListenerFile(rel, content)
 		if f == nil {
 			return content
 		}
@@ -193,7 +193,7 @@ func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Ve
 	}
 
 	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
-		f := analyzeListenerFile(content)
+		f := analyzeListenerFile(rel, content)
 		if f == nil {
 			return content
 		}
@@ -346,7 +346,7 @@ func (*listenerFile) callTakes(c *listenCall, s *listenerSite) bool {
 
 // analyzeListenerFile finds the listener settings of the file and its Listen calls. It
 // returns nil for a file that holds neither, or that does not parse.
-func analyzeListenerFile(content string) *listenerFile {
+func analyzeListenerFile(rel, content string) *listenerFile {
 	if !strings.Contains(content, ".Listen") && !strings.Contains(content, "Prefork") &&
 		!strings.Contains(content, "Network") && !strings.Contains(content, "DisableStartupMessage") &&
 		!strings.Contains(content, "EnablePrintRoutes") {
@@ -359,7 +359,7 @@ func analyzeListenerFile(content string) *listenerFile {
 	f := &listenerFile{
 		src:   src,
 		fiber: src.importName(renameFiberPath),
-		test:  src.importName(testingPath) != "",
+		test:  strings.HasSuffix(rel, "_test.go") || src.importName(testingPath) != "",
 	}
 
 	parents := src.parents()

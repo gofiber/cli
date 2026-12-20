@@ -799,3 +799,35 @@ func main() {
 	assert.Equal(t, mainContent, readFile(t, main))
 	assert.Contains(t, readFile(t, apps), "// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)")
 }
+
+// A _test.go file is a test whether or not it imports testing.
+func Test_MigrateConfigListenerFields_TestHelperFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main.go")
+	mainContent := `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func run(app *fiber.App) { _ = app.Listen(":3000") }
+
+func main() { run(fiber.New()) }
+`
+	require.NoError(t, os.WriteFile(main, []byte(mainContent), 0o600))
+	helper := filepath.Join(dir, "helper_test.go")
+	require.NoError(t, os.WriteFile(helper, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newTestApp() *fiber.App {
+	return fiber.New(fiber.Config{Prefork: true})
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, mainContent, readFile(t, main))
+	assert.Contains(t, readFile(t, helper), "\treturn fiber.New(fiber.Config{})\n")
+}
