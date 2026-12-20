@@ -38,6 +38,9 @@ func MigrateAppConfigFields(cmd *cobra.Command, cwd string, _, _ *semver.Version
 	return nil
 }
 
+const compressedSuffixNote = "// TODO: v3 names the br files .fiber.br and the zstd files .fiber.zst by default and panics " +
+	"when two codings share a suffix: set the suffixes of the other codings too"
+
 func migrateCompressedFileSuffixContent(content string) string {
 	if !strings.Contains(content, "CompressedFileSuffix") {
 		return content
@@ -49,6 +52,13 @@ func migrateCompressedFileSuffixContent(content string) string {
 	fiber := src.importName(renameFiberPath)
 	if fiber == "" {
 		return content
+	}
+	noteDefault := func(n ast.Node, value ast.Expr) {
+		v, ok := stringValue(value)
+		v = strings.TrimSpace(v)
+		if ok && (strings.EqualFold(v, ".fiber.br") || strings.EqualFold(v, ".fiber.zst")) {
+			src.noteAbove(n, compressedSuffixNote)
+		}
 	}
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -65,6 +75,7 @@ func migrateCompressedFileSuffixContent(content string) string {
 					src.replace(key, "CompressedFileSuffixes")
 					src.insertAt(kv.Value.Pos(), `map[string]string{"gzip": `)
 					src.insertAt(kv.Value.End(), "}")
+					noteDefault(kv, kv.Value)
 				}
 			}
 		case *ast.AssignStmt:
@@ -76,6 +87,7 @@ func migrateCompressedFileSuffixContent(content string) string {
 				src.replace(sel.Sel, "CompressedFileSuffixes")
 				src.insertAt(n.Rhs[0].Pos(), `map[string]string{"gzip": `)
 				src.insertAt(n.Rhs[0].End(), "}")
+				noteDefault(n, n.Rhs[0])
 			}
 		}
 		return true

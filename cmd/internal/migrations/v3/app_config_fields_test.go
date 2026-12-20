@@ -155,3 +155,30 @@ func main() {
 }
 `, readFile(t, file))
 }
+
+// v3 panics when two codings share a suffix: a gzip suffix that is the default of another
+// coding gets a note.
+func Test_MigrateAppConfigFields_SuffixOfAnotherCoding(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v2"
+
+func main() {
+	app := fiber.New(fiber.Config{CompressedFileSuffix: ".fiber.br"})
+	cfg := fiber.Config{}
+	cfg.CompressedFileSuffix = ".fiber.zst"
+	_, _ = app, cfg
+}
+`)
+
+	require.NoError(t, v3.MigrateAppConfigFields(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	note := "// TODO: v3 names the br files .fiber.br and the zstd files .fiber.zst by default and panics " +
+		"when two codings share a suffix: set the suffixes of the other codings too"
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t"+note+"\n\tapp := fiber.New(fiber.Config{CompressedFileSuffixes: map[string]string{\"gzip\": \".fiber.br\"}})\n")
+	assert.Contains(t, content, "\t"+note+"\n\tcfg.CompressedFileSuffixes = map[string]string{\"gzip\": \".fiber.zst\"}\n")
+}
