@@ -401,6 +401,10 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 		outer = p
 	}
 	ta, ok := parents[outer].(*ast.TypeAssertExpr)
+	if !ok && lv.pointer {
+		src.replace(call, read) // a nil pointer in an any would no longer be nil
+		return
+	}
 	if !ok {
 		// A variable the read declares stays an any, which the app may assert later.
 		switch p := parents[outer].(type) {

@@ -701,7 +701,8 @@ func handler(c fiber.Ctx) error {
 	id := (c.Locals("requestid")).(string)
 	rid := c.Locals("requestid")
 	_ = rid.(string)
-	_ = id
+	h := c.Locals("fiber.csrf.handler")
+	_, _ = id, h
 	return nil
 }
 `)
@@ -712,4 +713,6 @@ func handler(c fiber.Ctx) error {
 	content := readFile(t, file)
 	assert.Contains(t, content, "\tid := requestid.FromContext(c)\n")
 	assert.Contains(t, content, "\trid := any(requestid.FromContext(c))\n")
+	// A nil pointer in an any is not nil: a pointer stays as the function returns it.
+	assert.Contains(t, content, "\th := csrf.HandlerFromContext(c)\n")
 }
