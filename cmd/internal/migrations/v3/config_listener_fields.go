@@ -82,7 +82,8 @@ type listenerSite struct {
 	settings listenerSettings
 	bound    bool
 	// reread is set for an app whose settings may not be what they were when the app was
-	// made by the time its Listen reads them: they are left as notes
+	// made by the time its Listen reads them, or that shares its Listen with another config:
+	// they are left as notes
 	reread bool
 }
 
@@ -105,10 +106,10 @@ type listenerFile struct {
 }
 
 // listenerGroup is what the files of a package hold of the settings of apps listened in another
-// file, and of the Listen calls that no app of their own file accounts for.
+// file, and the number of Listen calls that no app of their own file accounts for.
 type listenerGroup struct {
-	orphans   map[string]listenerSettings
-	receivers map[string]bool
+	orphans map[string]listenerSettings
+	calls   int
 }
 
 // listenerScope is what the files of programs, or those of tests, hold: the group of each
@@ -123,7 +124,7 @@ type listenerScope struct {
 func (sc *listenerScope) group(key string) *listenerGroup {
 	g := sc.pkgs[key]
 	if g == nil {
-		g = &listenerGroup{orphans: map[string]listenerSettings{}, receivers: map[string]bool{}}
+		g = &listenerGroup{orphans: map[string]listenerSettings{}}
 		sc.pkgs[key] = g
 	}
 	return g
@@ -142,7 +143,7 @@ const (
 // file: they move only to the one Listen of the package that no app accounts for. A Listen of
 // another package may be one of anything, so there the settings are left as a note.
 func (g *listenerGroup) action(anyReceivers bool) (orphanAction, listenerSettings) {
-	if len(g.orphans) == 1 && len(g.receivers) == 1 {
+	if len(g.orphans) == 1 && g.calls == 1 {
 		for _, s := range g.orphans {
 			if s.portable() {
 				return orphanApply, s
@@ -182,7 +183,7 @@ func MigrateConfigListenerFields(cmd *cobra.Command, cwd string, _, _ *semver.Ve
 		}
 		for _, c := range f.calls {
 			if !c.bound {
-				g.receivers[c.recv] = true
+				g.calls++
 				sc.receivers = true
 			}
 		}
@@ -215,7 +216,9 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 	needFiber := false
 	for _, s := range f.sites {
 		var note func(old string, set listenerSetting) string
-		if (!s.bound && action == orphanNote && !f.test) || s.reread {
+		// An app listened in its function may be the one a Listen of another function is called on.
+		elsewhere := s.bound && s.direct == nil && g.calls > 0 && action != orphanApply
+		if (((!s.bound && action == orphanNote) || elsewhere) && !f.test) || s.reread {
 			note = func(old string, set listenerSetting) string {
 				return fmt.Sprintf("// TODO: migrate %s: %s (%s in the fiber.ListenConfig of this app's Listen)", old, set.value, set)
 			}
@@ -253,6 +256,7 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 			for _, s := range f.sites {
 				if s.bound && !s.reread && f.callTakes(c, s) {
 					needFiber = f.applyListenSettings(c.call, c.cfg, s.settings) || needFiber
+					break
 				}
 			}
 		case action == orphanApply:
@@ -421,9 +425,16 @@ func analyzeListenerFile(content string) *listenerFile {
 	// An app made and listened in the same function, or made at package level, takes its
 	// own settings. A site whose app is listened in no call of the file is an orphan.
 	for _, c := range f.calls {
+		takers := map[string]bool{}
 		for _, s := range f.sites {
 			if f.callTakes(c, s) {
 				c.bound, s.bound = true, true
+				takers[s.settings.String()] = true
+			}
+		}
+		if len(takers) > 1 {
+			for _, s := range f.sites {
+				s.reread = s.reread || f.callTakes(c, s)
 			}
 		}
 	}

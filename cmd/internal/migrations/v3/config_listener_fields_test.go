@@ -693,3 +693,109 @@ func decide() bool { return true }
 	assert.Contains(t, content, "\t// TODO: migrate Prefork: decide() (EnablePrefork: decide() in the fiber.ListenConfig of this app's Listen)\n")
 	assert.Contains(t, content, "\tapp.Listen(\":3002\")\n")
 }
+
+// Configs that disagree about one Listen leave notes; configs that agree reach it once.
+func Test_MigrateConfigListenerFields_SeveralConfigsOneListen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func run(prod bool) {
+	var app *fiber.App
+	if prod {
+		app = fiber.New(fiber.Config{Prefork: true})
+	} else {
+		app = fiber.New(fiber.Config{Prefork: false})
+	}
+	app.Listen(":3000")
+}
+
+func again() {
+	app := fiber.New(fiber.Config{Prefork: true})
+	app = fiber.New(fiber.Config{Prefork: true})
+	app.Listen(":3001", fiber.ListenConfig{})
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)")
+	assert.Contains(t, content, "// TODO: migrate Prefork: false (EnablePrefork: false in the fiber.ListenConfig of this app's Listen)")
+	assert.Contains(t, content, "\tapp.Listen(\":3000\")\n")
+	assert.Contains(t, content, "\tapp.Listen(\":3001\", fiber.ListenConfig{EnablePrefork: true})\n")
+}
+
+// An app listened in its own function may be listened in another one too: its config keeps a note.
+func Test_MigrateConfigListenerFields_BoundAppListenedElsewhere(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	app := fiber.New(fiber.Config{Prefork: true})
+	go startTLS(app)
+	app.Listen(":3000")
+}
+
+func startTLS(app *fiber.App) {
+	app.Listen(":443", fiber.ListenConfig{CertFile: "cert.pem", CertKeyFile: "key.pem"})
+}
+`)
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)\n\tapp := fiber.New(fiber.Config{})\n")
+	assert.Contains(t, content, "\tapp.Listen(\":3000\", fiber.ListenConfig{EnablePrefork: true})\n")
+	assert.Contains(t, content, "\tapp.Listen(\":443\", fiber.ListenConfig{CertFile: \"cert.pem\", CertKeyFile: \"key.pem\"})\n")
+}
+
+// Two Listen calls on receivers of one name are two targets: the settings stay a note.
+func Test_MigrateConfigListenerFields_SameReceiverNameTwice(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	apps := filepath.Join(dir, "apps.go")
+	require.NoError(t, os.WriteFile(apps, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newPublic() *fiber.App {
+	return fiber.New(fiber.Config{Prefork: true})
+}
+
+func newAdmin() *fiber.App {
+	return fiber.New()
+}
+`), 0o600))
+	main := filepath.Join(dir, "main.go")
+	mainContent := `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func runPublic(app *fiber.App) { _ = app.Listen(":3000") }
+
+func runAdmin(app *fiber.App) { _ = app.Listen(":9000") }
+
+func main() {
+	go runAdmin(newAdmin())
+	runPublic(newPublic())
+}
+`
+	require.NoError(t, os.WriteFile(main, []byte(mainContent), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Equal(t, mainContent, readFile(t, main))
+	assert.Contains(t, readFile(t, apps), "// TODO: migrate Prefork: true (EnablePrefork: true in the fiber.ListenConfig of this app's Listen)")
+}
