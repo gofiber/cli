@@ -158,3 +158,22 @@ func foo(t *testing.T) {
 	assert.Contains(t, content, "require.Equal(t, 1, 1)")
 	assert.NotContains(t, content, "utils.")
 }
+
+// The argument of an AddTrailingSlash written over several lines keeps its trailing comma.
+func Test_MigrateUtilsImport_AddTrailingSlashMultiline(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3/utils"
+
+var _ = utils.AddTrailingSlash(
+	"/api",
+)
+`)
+
+	require.NoError(t, v3.MigrateUtilsImport(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	assert.Contains(t, readFile(t, file), "var _ = strings.TrimSuffix(\n\t\"/api\", \"/\",\n) + \"/\"\n")
+}

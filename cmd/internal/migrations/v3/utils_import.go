@@ -104,7 +104,7 @@ func migrateUtilsContent(content string) string {
 					src.insertAt(n.Pos(), "(")
 				}
 				src.replace(n.Fun, stringsName+".TrimSuffix")
-				src.insertAt(n.Rparen, `, "/"`)
+				src.insertAt(n.Args[0].End(), `, "/"`)
 				src.insertAt(n.End(), ` + "/"`)
 				if paren {
 					src.insertAt(n.End(), ")")
