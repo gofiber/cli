@@ -865,3 +865,34 @@ func newTestApp() *fiber.App {
 
 	assert.Contains(t, readFile(t, file), "\t_ = quiet\n\treturn fiber.New(fiber.Config{})\n")
 }
+
+// Every variable the dropped value reads stays read, from a closure of its function too.
+func Test_MigrateConfigListenerFields_DroppedLocalShapes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "helper_test.go")
+	require.NoError(t, os.WriteFile(file, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newTestApp() *fiber.App {
+	quiet := true
+	return func() *fiber.App {
+		return fiber.New(fiber.Config{DisableStartupMessage: quiet})
+	}()
+}
+
+func newPointerApp() *fiber.App {
+	prefork := new(bool)
+	return fiber.New(fiber.Config{Prefork: *prefork})
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t\t_ = quiet\n\t\treturn fiber.New(fiber.Config{})\n")
+	assert.Contains(t, content, "\t_ = prefork\n\treturn fiber.New(fiber.Config{})\n")
+}

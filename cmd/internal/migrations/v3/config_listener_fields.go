@@ -241,8 +241,10 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 			}
 			kv := s.lit.Elts[i].(*ast.KeyValueExpr) //nolint:errcheck,forcetypeassert // dropped holds key-value elements only
 			// Only a Listen of this function takes the value over.
-			if id, ok := kv.Value.(*ast.Ident); ok && (!s.bound || s.reread) {
-				f.keepRead(s.lit, id.Name)
+			if !s.bound || s.reread {
+				for _, name := range identsOf(kv.Value) {
+					f.keepRead(s.lit, name)
+				}
 			}
 			if note == nil {
 				return true, ""
@@ -288,10 +290,33 @@ func (f *listenerFile) keepRead(lit *ast.CompositeLit, name string) {
 		case *ast.FuncDecl, *ast.FuncLit:
 			if stmt != nil && declares(p, name) {
 				f.src.insertAt(stmt.Pos(), "_ = "+name+"\n"+f.src.lineIndent(stmt))
+				return
 			}
-			return
+			if _, ok := p.(*ast.FuncDecl); ok {
+				return
+			}
 		}
 	}
+}
+
+// identsOf returns the names that e reads, each once: not those of the fields it selects.
+func identsOf(e ast.Expr) []string {
+	var names []string
+	var visit func(n ast.Node) bool
+	visit = func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.SelectorExpr:
+			ast.Inspect(n.X, visit)
+			return false
+		case *ast.Ident:
+			if !slices.Contains(names, n.Name) {
+				names = append(names, n.Name)
+			}
+		}
+		return true
+	}
+	ast.Inspect(e, visit)
+	return names
 }
 
 // declares reports whether fn declares a variable name, other than as a parameter.
