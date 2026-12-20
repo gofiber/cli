@@ -239,15 +239,15 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 			if !ok {
 				return false, ""
 			}
+			kv := s.lit.Elts[i].(*ast.KeyValueExpr) //nolint:errcheck,forcetypeassert // dropped holds key-value elements only
+			// Only a Listen of this function takes the value over.
+			if id, ok := kv.Value.(*ast.Ident); ok && (!s.bound || s.reread) {
+				f.keepRead(s.lit, id.Name)
+			}
 			if note == nil {
 				return true, ""
 			}
-			kv := s.lit.Elts[i].(*ast.KeyValueExpr) //nolint:errcheck,forcetypeassert // dropped holds key-value elements only
-			text := note(old, listenerSetting{field: newListenerField(old), value: f.src.text(kv.Value)})
-			if id, ok := kv.Value.(*ast.Ident); ok && text != "" {
-				f.keepRead(s.lit, id.Name)
-			}
-			return true, text
+			return true, note(old, listenerSetting{field: newListenerField(old), value: f.src.text(kv.Value)})
 		})
 		for _, c := range f.calls {
 			if s.direct != nil && c.call == s.direct {
@@ -276,7 +276,7 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 }
 
 // keepRead reads the local variable name in front of the statement of lit, whose field that
-// read it became a note: a variable that is only set does not compile.
+// read it is dropped: a variable that is only set does not compile.
 func (f *listenerFile) keepRead(lit *ast.CompositeLit, name string) {
 	var stmt ast.Node
 	for n := ast.Node(lit); n != nil; n = f.parents[n] {

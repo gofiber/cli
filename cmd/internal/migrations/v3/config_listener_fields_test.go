@@ -843,3 +843,25 @@ func newTestApp() *fiber.App {
 	assert.Equal(t, mainContent, readFile(t, main))
 	assert.Contains(t, readFile(t, helper), "\treturn fiber.New(fiber.Config{})\n")
 }
+
+// A setting dropped without a note keeps the read of its local variable too.
+func Test_MigrateConfigListenerFields_DroppedLocal(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "helper_test.go")
+	require.NoError(t, os.WriteFile(file, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func newTestApp() *fiber.App {
+	quiet := true
+	return fiber.New(fiber.Config{DisableStartupMessage: quiet})
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	assert.Contains(t, readFile(t, file), "\t_ = quiet\n\treturn fiber.New(fiber.Config{})\n")
+}
