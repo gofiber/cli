@@ -636,11 +636,11 @@ func addImport(content, path string) string {
 // joins the group it belongs to.
 func addImportSpec(content, name, path string) string {
 	spec := strconv.Quote(path)
-	if strings.Contains(content, spec) {
-		return content
-	}
 	if name != "" {
 		spec = name + " " + spec
+	}
+	if strings.Contains(content, spec) {
+		return content
 	}
 
 	if idx := strings.Index(content, "import (\n"); idx != -1 {

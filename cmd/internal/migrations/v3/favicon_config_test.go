@@ -128,6 +128,8 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/favicon"
 )
 
+const key = "path"
+
 func register(app *fiber.App, path string) {
 	app.Use(favicon.New(favicon.Config{File: path, FileSystem: http.Dir("./public")}))
 }
