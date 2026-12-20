@@ -17,9 +17,13 @@ import (
 
 var timePath = regexp.MustCompile(`^time$`)
 
+const appTestZeroNote = "// TODO: v2 timed out at once for a timeout of 0, where v3 waits without one for a TestConfig " +
+	"with Timeout 0: give this Test the fiber.TestConfig it needs"
+
 // MigrateAppTestConfig turns the timeout in milliseconds that app.Test took in v2 into the
 // fiber.TestConfig it takes in v3. A timeout of -1, which v2 read as none, is a TestConfig
-// without one; any other keeps failing the test when the app answers too late, as v2 did.
+// without one; a timeout of 0 gets a note; any other keeps failing the test when the app
+// answers too late, as v2 did.
 func MigrateAppTestConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	dirs, err := fiberPackages(cwd)
 	if err != nil {
@@ -104,6 +108,10 @@ func migrateAppTestContent(content string, srcs *appSources) string {
 			return true // a TestConfig already, or not a timeout
 		case *ast.BasicLit:
 			if a.Kind != token.INT {
+				return true
+			}
+			if a.Value == "0" {
+				src.noteAbove(call, appTestZeroNote)
 				return true
 			}
 		}

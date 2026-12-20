@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -337,4 +338,36 @@ func TestAPI(t *testing.T) {
 	assert.Contains(t, content, "\t_, _ = server.New().Test(req, "+cfg+")\n")
 	assert.Contains(t, content, "\t_, _ = server.Default.Test(req, "+cfg+")\n")
 	assert.Contains(t, content, "\t_, _ = (server.New)().Test(req, "+cfg+")\n")
+}
+
+// A timeout of 0 timed out at once in v2, where a TestConfig without a Timeout waits: the call
+// gets a note instead of a guess.
+func Test_MigrateAppTestConfig_ZeroTimeout(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"net/http/httptest"
+
+	"github.com/gofiber/fiber/v2"
+)
+
+func main() {
+	app := fiber.New()
+	req := httptest.NewRequest(fiber.MethodGet, "/", nil)
+	_, _ = app.Test(req, 0)
+}
+`)
+
+	for range 2 {
+		require.NoError(t, v3.MigrateAppTestConfig(newCmd(&bytes.Buffer{}), dir, nil, nil))
+	}
+
+	note := "// TODO: v2 timed out at once for a timeout of 0, where v3 waits without one for a TestConfig " +
+		"with Timeout 0: give this Test the fiber.TestConfig it needs"
+	content := readFile(t, file)
+	assert.Equal(t, 1, strings.Count(content, note))
+	assert.Contains(t, content, "\t"+note+"\n\t_, _ = app.Test(req, 0)\n")
 }
