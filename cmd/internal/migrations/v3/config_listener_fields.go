@@ -432,6 +432,7 @@ func analyzeListenerFile(rel, content string) *listenerFile {
 		}
 	}
 
+	var made []*listenerSite // every app made, its settings left out
 	ast.Inspect(src.file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.CompositeLit:
@@ -441,6 +442,9 @@ func analyzeListenerFile(rel, content string) *listenerFile {
 				}
 			}
 		case *ast.CallExpr:
+			if f.isNew(n) {
+				made = append(made, &listenerSite{binding: f.bindingOf(n, parents), fn: enclosingFunc(n)})
+			}
 			sel, ok := n.Fun.(*ast.SelectorExpr)
 			if !ok || (sel.Sel.Name != "Listen" && sel.Sel.Name != "Listener") {
 				return true
@@ -472,11 +476,23 @@ func analyzeListenerFile(rel, content string) *listenerFile {
 	// own settings. A site whose app is listened in no call of the file is an orphan.
 	for _, c := range f.calls {
 		takers := map[string]bool{}
+		sites := 0
 		for _, s := range f.sites {
 			if f.callTakes(c, s) {
 				c.bound, s.bound = true, true
 				takers[s.settings.String()] = true
+				sites++
 			}
+		}
+		// An app made without listener settings may be the one listened, too.
+		apps := 0
+		for _, m := range made {
+			if f.callTakes(c, m) {
+				apps++
+			}
+		}
+		if sites > 0 && apps > sites {
+			takers[""] = true
 		}
 		if len(takers) > 1 {
 			for _, s := range f.sites {
@@ -605,26 +621,33 @@ func (f *listenerFile) site(lit *ast.CompositeLit, parents map[ast.Node]ast.Node
 		return s
 	}
 	s.fn = enclosingFunc(newCall)
-	switch p := parents[newCall].(type) {
-	case *ast.AssignStmt:
-		for i, rhs := range p.Rhs {
-			if rhs == newCall && i < len(p.Lhs) {
-				s.binding = f.src.text(p.Lhs[i])
-			}
-		}
-	case *ast.ValueSpec:
-		for i, v := range p.Values {
-			if v == newCall && i < len(p.Names) {
-				s.binding = p.Names[i].Name
-			}
-		}
-	case *ast.SelectorExpr:
-		// A Listen called on the app that fiber.New returns.
+	s.binding = f.bindingOf(newCall, parents)
+	// A Listen called on the app that fiber.New returns.
+	if p, ok := parents[newCall].(*ast.SelectorExpr); ok {
 		if call, ok := parents[p].(*ast.CallExpr); ok && call.Fun == p && (p.Sel.Name == "Listen" || p.Sel.Name == "Listener") {
 			s.direct = call
 		}
 	}
 	return s
+}
+
+// bindingOf returns the expression the app that newCall makes is assigned to, "" when it is not.
+func (f *listenerFile) bindingOf(newCall *ast.CallExpr, parents map[ast.Node]ast.Node) string {
+	switch p := parents[newCall].(type) {
+	case *ast.AssignStmt:
+		for i, rhs := range p.Rhs {
+			if rhs == newCall && i < len(p.Lhs) {
+				return f.src.text(p.Lhs[i])
+			}
+		}
+	case *ast.ValueSpec:
+		for i, v := range p.Values {
+			if v == newCall && i < len(p.Names) {
+				return p.Names[i].Name
+			}
+		}
+	}
+	return ""
 }
 
 // newCallOf returns the call of fiber.New that the literal is an argument of.

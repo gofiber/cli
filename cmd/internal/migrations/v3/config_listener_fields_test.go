@@ -714,6 +714,16 @@ func run(prod bool) {
 	app.Listen(":3000")
 }
 
+func dev(prod bool) {
+	var app *fiber.App
+	if prod {
+		app = fiber.New(fiber.Config{Prefork: true})
+	} else {
+		app = fiber.New()
+	}
+	app.Listen(":3002")
+}
+
 func again() {
 	app := fiber.New(fiber.Config{Prefork: true})
 	app = fiber.New(fiber.Config{Prefork: true})
@@ -729,6 +739,7 @@ func again() {
 	assert.Contains(t, content, "// TODO: migrate Prefork: false (EnablePrefork: false in the fiber.ListenConfig of this app's Listen)")
 	assert.Contains(t, content, "\tapp.Listen(\":3000\")\n")
 	assert.Contains(t, content, "\tapp.Listen(\":3001\", fiber.ListenConfig{EnablePrefork: true})\n")
+	assert.Contains(t, content, "\tapp.Listen(\":3002\")\n")
 }
 
 // An app listened in its own function may be listened in another one too: its config keeps a note.
