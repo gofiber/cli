@@ -20,6 +20,29 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+const embeddedControlLoggerNote = "// TODO: v3 has no ControlLogger: embed a type of your own with SetLevel(%s.Level) and SetOutput(io.Writer)"
+
+// embeddedControlLoggers returns the types of the struct fields that embed the ControlLogger of
+// one of the imports names.
+func embeddedControlLoggers(src *sourceEdits, names map[string]bool) []*ast.SelectorExpr {
+	var fields []*ast.SelectorExpr
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		st, ok := n.(*ast.StructType)
+		if !ok {
+			return true
+		}
+		for _, f := range st.Fields.List {
+			if sel, ok := f.Type.(*ast.SelectorExpr); ok && len(f.Names) == 0 {
+				if id, ok := sel.X.(*ast.Ident); ok && names[id.Name] && sel.Sel.Name == "ControlLogger" {
+					fields = append(fields, sel)
+				}
+			}
+		}
+		return true
+	})
+	return fields
+}
+
 func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	fiberImport := regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+/log$`)
 	reLoggerType := regexp.MustCompile(`(?m)^func\s+(?:\(\w+\s+\*?\w+\)\s+)?Logger\(\)\s*(\*?\w+(?:\.\w+)*)\s*{`)
@@ -36,6 +59,7 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		}
 
 		aliases := make([]string, 0, len(file.Imports))
+		names := map[string]bool{}
 		for _, imp := range file.Imports {
 			path, err := strconv.Unquote(imp.Path.Value)
 			if err != nil {
@@ -51,6 +75,7 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 				alias = path[idx+1:]
 			}
 			aliases = append(aliases, regexp.QuoteMeta(alias))
+			names[alias] = true
 		}
 
 		if len(aliases) == 0 {
@@ -87,12 +112,33 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 			{reLoggerToWriter, "%s.LoggerToWriter[%s](", 2},
 		}
 
+		// An interface literal cannot be embedded in a struct: those stay, with a note.
+		embedded := map[int]bool{}
+		if src, ok := parseForEdits(content); ok {
+			for _, sel := range embeddedControlLoggers(src, names) {
+				embedded[src.offset(sel.Pos())] = true
+			}
+		}
 		usedIO := false
-		content = reControlLogger.ReplaceAllStringFunc(content, func(m string) string {
-			sub := reControlLogger.FindStringSubmatch(m)
+		var b strings.Builder
+		last := 0
+		for _, m := range reControlLogger.FindAllStringSubmatchIndex(content, -1) {
+			if embedded[m[0]] {
+				continue
+			}
 			usedIO = true
-			return "interface{ SetLevel(" + sub[1] + ".Level); SetOutput(io.Writer) }" + sub[2]
-		})
+			b.WriteString(content[last:m[0]])                                                                                   //nolint:errcheck // strings.Builder.WriteString never fails
+			b.WriteString("interface{ SetLevel(" + content[m[2]:m[3]] + ".Level); SetOutput(io.Writer) }" + content[m[4]:m[5]]) //nolint:errcheck // strings.Builder.WriteString never fails
+			last = m[1]
+		}
+		b.WriteString(content[last:]) //nolint:errcheck // strings.Builder.WriteString never fails
+		content = b.String()
+		if src, ok := parseForEdits(content); ok && len(embedded) > 0 {
+			for _, sel := range embeddedControlLoggers(src, names) {
+				src.noteAbove(sel, fmt.Sprintf(embeddedControlLoggerNote, src.text(sel.X)))
+			}
+			content = src.apply()
+		}
 		if usedIO && !strings.Contains(content, `"io"`) {
 			content = addImport(content, "io")
 		}

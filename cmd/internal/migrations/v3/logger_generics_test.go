@@ -590,3 +590,31 @@ var (
 	assert.Contains(t, content, "\t_ catalog.ControlLogger\n")
 	assert.Contains(t, content, "\t_ interface {\n\t\tSetLevel(log.Level)\n\t\tSetOutput(io.Writer)\n\t} = log.DefaultLogger[any]()\n")
 }
+
+// An interface literal cannot be embedded in a struct: an embedded ControlLogger stays, with a note.
+func Test_MigrateLoggerGenerics_EmbeddedControlLogger(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v2/log"
+
+type service struct {
+	log.ControlLogger
+	name string
+}
+
+var _ log.ControlLogger = service{}
+`)
+
+	for range 2 {
+		require.NoError(t, v3.MigrateLoggerGenerics(newCmd(&bytes.Buffer{}), dir, nil, nil))
+	}
+
+	note := "// TODO: v3 has no ControlLogger: embed a type of your own with SetLevel(log.Level) and SetOutput(io.Writer)"
+	content := readFile(t, file)
+	assert.Equal(t, 1, strings.Count(content, note))
+	assert.Contains(t, content, "\t"+note+"\n\tlog.ControlLogger\n")
+	assert.Contains(t, content, "var _ interface {\n")
+}
