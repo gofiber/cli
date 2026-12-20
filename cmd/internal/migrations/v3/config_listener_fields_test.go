@@ -927,3 +927,48 @@ func startMetrics() {
 	assert.Contains(t, content, "\t_ = app.Listen(\":3000\", fiber.ListenConfig{EnablePrefork: true})\n")
 	assert.Contains(t, content, "\t_ = m.Listen(\":9090\")\n")
 }
+
+// A config of the package that an app is made from reaches its Listen, in its file or another.
+func Test_MigrateConfigListenerFields_PackageConfigVar(t *testing.T) {
+	t.Parallel()
+
+	same := t.TempDir()
+	sameFile := writeTempFile(t, same, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+var cfg = fiber.Config{Prefork: true}
+
+func main() {
+	app := fiber.New(cfg)
+	app.Listen(":3000")
+}
+`)
+	other := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(other, "config.go"), []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+var Cfg = fiber.Config{Prefork: true}
+`), 0o600))
+	otherMain := filepath.Join(other, "main.go")
+	require.NoError(t, os.WriteFile(otherMain, []byte(`package main
+
+import "github.com/gofiber/fiber/v3"
+
+func main() {
+	app := fiber.New(Cfg)
+	app.Listen(":3000")
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), same, nil, nil))
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), other, nil, nil))
+
+	for _, file := range []string{sameFile, otherMain} {
+		content := readFile(t, file)
+		assert.Contains(t, content, "\tapp.Listen(\":3000\", fiber.ListenConfig{EnablePrefork: true})\n", file)
+		assert.NotContains(t, content, "TODO", file)
+	}
+}

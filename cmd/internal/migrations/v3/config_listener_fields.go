@@ -81,6 +81,7 @@ type listenerSite struct {
 	binding  string         // the expression the app is assigned to, "" when it is not
 	settings listenerSettings
 	bound    bool
+	opaque   bool // made from a config this function does not declare
 	// reread is set for an app whose settings may not be what they were when the app was
 	// made by the time its Listen reads them, or that shares its Listen with another config:
 	// they are left as notes
@@ -468,7 +469,9 @@ func analyzeListenerFile(rel, content string) *listenerFile {
 			}
 		case *ast.CallExpr:
 			if f.isNew(n) {
-				made = append(made, &listenerSite{binding: f.bindingOf(n, parents), fn: enclosingFunc(n)})
+				fn := enclosingFunc(n)
+				opaque := slices.ContainsFunc(n.Args, func(a ast.Expr) bool { return !ownConfig(a, fn) })
+				made = append(made, &listenerSite{binding: f.bindingOf(n, parents), fn: fn, opaque: opaque})
 			}
 			sel, ok := n.Fun.(*ast.SelectorExpr)
 			if !ok || (sel.Sel.Name != "Listen" && sel.Sel.Name != "Listener") {
@@ -510,13 +513,17 @@ func analyzeListenerFile(rel, content string) *listenerFile {
 			}
 		}
 		// An app made without listener settings may be the one listened, too.
-		apps := 0
+		apps, own := 0, 0
 		for _, m := range made {
 			if f.callTakes(c, m) {
 				apps++
+				if !m.opaque {
+					own++
+				}
 			}
 		}
-		c.bound = c.bound || apps > 0
+		// The config of another function may be one listened elsewhere.
+		c.bound = c.bound || own > 0
 		if sites > 0 && apps > sites {
 			takers[""] = true
 		}
@@ -708,4 +715,13 @@ func assignedName(lit *ast.CompositeLit, parents map[ast.Node]ast.Node) string {
 		}
 	}
 	return ""
+}
+
+// ownConfig reports whether a, an argument of fiber.New, is a literal or a variable of fn.
+func ownConfig(a ast.Expr, fn ast.Node) bool {
+	if _, ok := a.(*ast.CompositeLit); ok {
+		return true
+	}
+	id, ok := a.(*ast.Ident)
+	return ok && fn != nil && declares(fn, id.Name)
 }
