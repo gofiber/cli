@@ -126,16 +126,23 @@ func goModFiles(cwd string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("walk %s: %w", cwd, err)
 	}
-	files := []string{root}
+	modDirs := map[string]bool{}
 	for _, mod := range nested {
-		prefix := filepath.Dir(mod) + string(filepath.Separator)
-		holds, changes := false, false
-		for path, included := range goFiles {
-			if strings.HasPrefix(path, prefix) {
-				holds, changes = true, changes || included
+		modDirs[filepath.Dir(mod)] = true
+	}
+	// A Go file belongs to the nearest module around it.
+	holds, changes := map[string]bool{}, map[string]bool{}
+	for path, included := range goFiles {
+		for d := filepath.Dir(path); d != filepath.Dir(d); d = filepath.Dir(d) {
+			if modDirs[d] {
+				holds[d], changes[d] = true, changes[d] || included
+				break
 			}
 		}
-		if changes || !holds {
+	}
+	files := []string{root}
+	for _, mod := range nested {
+		if d := filepath.Dir(mod); changes[d] || !holds[d] {
 			files = append(files, mod)
 		}
 	}

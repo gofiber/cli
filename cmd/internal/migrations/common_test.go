@@ -260,3 +260,31 @@ func Test_Migrate_StepsAgreeOnSkippedDirs(t *testing.T) {
 		assert.Equal(t, files[name], readFile(t, filepath.Join(dir, filepath.FromSlash(name))), name)
 	}
 }
+
+// A Go file belongs to the module nearest to it, not to the ones around that module.
+func Test_MigrateGoPkgs_NearestModule(t *testing.T) {
+	dir := t.TempDir()
+	v2Mod := func(name string) string {
+		return "module " + name + "\n\ngo 1.22\n\nrequire github.com/gofiber/fiber/v2 v2.52.16\n"
+	}
+	src := "package main\n\nimport _ \"github.com/gofiber/fiber/v2\"\n"
+	files := map[string]string{
+		"go.mod":      v2Mod("example"),
+		"a/go.mod":    v2Mod("example/a"),
+		"a/main.go":   src,
+		"a/b/go.mod":  v2Mod("example/a/b"),
+		"a/b/main.go": src,
+	}
+	for name, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	}
+
+	internal.SetFileFilters(nil, []string{filepath.Join("a", "main.go")})
+	defer internal.SetFileFilters(nil, nil)
+	require.NoError(t, migrations.MigrateGoPkgs(newCmd(&bytes.Buffer{}), dir, nil, semver.MustParse("3.8.0")))
+
+	assert.Equal(t, files["a/go.mod"], readFile(t, filepath.Join(dir, "a", "go.mod")))
+	assert.Contains(t, readFile(t, filepath.Join(dir, "a", "b", "go.mod")), "github.com/gofiber/fiber/v3 v3.8.0")
+}
