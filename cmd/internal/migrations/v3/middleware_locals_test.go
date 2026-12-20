@@ -703,6 +703,9 @@ func handler(c fiber.Ctx) error {
 	_ = rid.(string)
 	h := c.Locals("fiber.csrf.handler")
 	_, _ = id, h
+	if got := c.Locals("requestid"); got != nil {
+		return nil
+	}
 	return nil
 }
 `)
@@ -715,4 +718,6 @@ func handler(c fiber.Ctx) error {
 	assert.Contains(t, content, "\trid := any(requestid.FromContext(c))\n")
 	// A nil pointer in an any is not nil: a pointer stays as the function returns it.
 	assert.Contains(t, content, "\th := csrf.HandlerFromContext(c)\n")
+	// Only a variable the function asserts stays an any: a nil check fails to compile instead.
+	assert.Contains(t, content, "\tif got := requestid.FromContext(c); got != nil {\n")
 }

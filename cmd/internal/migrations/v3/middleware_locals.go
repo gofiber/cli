@@ -396,7 +396,7 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 	ctx := src.text(call.Fun.(*ast.SelectorExpr).X) //nolint:errcheck,forcetypeassert // localsRead checked it
 	read := fmt.Sprintf("%s.%s(%s)", name, lv.fn, ctx)
 
-	var outer ast.Node = call
+	var outer ast.Expr = call
 	for p, ok := parents[outer].(*ast.ParenExpr); ok; p, ok = parents[outer].(*ast.ParenExpr) {
 		outer = p
 	}
@@ -406,16 +406,22 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 		return
 	}
 	if !ok {
-		// A variable the read declares stays an any, which the app may assert later.
+		// A variable the read declares, which the function asserts later, stays an any.
+		var name *ast.Ident
 		switch p := parents[outer].(type) {
 		case *ast.AssignStmt:
-			if p.Tok == token.DEFINE {
-				read = "any(" + read + ")"
+			if i := slices.Index(p.Rhs, outer); p.Tok == token.DEFINE && i >= 0 && i < len(p.Lhs) {
+				if id, ok := p.Lhs[i].(*ast.Ident); ok {
+					name = id
+				}
 			}
 		case *ast.ValueSpec:
-			if p.Type == nil {
-				read = "any(" + read + ")"
+			if i := slices.Index(p.Values, outer); p.Type == nil && i >= 0 && i < len(p.Names) {
+				name = p.Names[i]
 			}
+		}
+		if name != nil && assertedIn(enclosingFuncOf(parents, call), name.Name) {
+			read = "any(" + read + ")"
 		}
 		src.replace(call, read)
 		return
@@ -438,4 +444,30 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 		return
 	}
 	src.replace(ta, read)
+}
+
+func enclosingFuncOf(parents map[ast.Node]ast.Node, n ast.Node) ast.Node {
+	for p := parents[n]; p != nil; p = parents[p] {
+		switch p.(type) {
+		case *ast.FuncDecl, *ast.FuncLit:
+			return p
+		}
+	}
+	return nil
+}
+
+// assertedIn reports whether fn asserts the type of the variable name.
+func assertedIn(fn ast.Node, name string) bool {
+	if fn == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(fn, func(n ast.Node) bool {
+		if ta, ok := n.(*ast.TypeAssertExpr); ok {
+			id, ok := ast.Unparen(ta.X).(*ast.Ident)
+			found = found || (ok && id.Name == name)
+		}
+		return !found
+	})
+	return found
 }
