@@ -226,9 +226,13 @@ func sessionEscapes(body *ast.BlockStmt, sess *ast.Ident) bool {
 			case *ast.ReturnStmt, *ast.SendStmt:
 				escapes = used
 			case *ast.AssignStmt:
-				child := stack[i+1]
-				at := slices.IndexFunc(anc.Rhs, func(e ast.Expr) bool { return e == child })
-				escapes = used && at >= 0 && !isBlankAt(anc.Lhs, at)
+				escapes = used && keeps(anc.Lhs, anc.Rhs, stack[i+1])
+			case *ast.ValueSpec:
+				names := make([]ast.Expr, len(anc.Names))
+				for j, n := range anc.Names {
+					names[j] = n
+				}
+				escapes = used && keeps(names, anc.Values, stack[i+1])
 			}
 		}
 		return true
@@ -236,9 +240,21 @@ func sessionEscapes(body *ast.BlockStmt, sess *ast.Ident) bool {
 	return escapes
 }
 
-func isBlankAt(lhs []ast.Expr, i int) bool {
-	id, ok := lhs[min(i, len(lhs)-1)].(*ast.Ident)
-	return ok && id.Name == "_"
+// keeps reports whether a destination other than _ receives value, one of values.
+func keeps(dst, values []ast.Expr, value ast.Node) bool {
+	at := slices.IndexFunc(values, func(e ast.Expr) bool { return e == value })
+	if at < 0 {
+		return false
+	}
+	isBlank := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == "_"
+	}
+	if len(values) == len(dst) {
+		return !isBlank(dst[at])
+	}
+	// One call gives every destination a result.
+	return slices.ContainsFunc(dst, func(e ast.Expr) bool { return !isBlank(e) })
 }
 
 // isSessionStoreInFunction checks if the given variable name appears to be a session store

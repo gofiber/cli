@@ -1003,6 +1003,20 @@ func logged(c fiber.Ctx) {
     sess, _ := store.Get(c)
     go println(sess.ID())
 }
+
+func declared(c fiber.Ctx) *session.Session {
+    sess, _ := store.Get(c)
+    var out = sess
+    return out
+}
+
+func pair(s *session.Session) (int, *session.Session) { return 0, s }
+
+func split(c fiber.Ctx) *session.Session {
+    sess, _ := store.Get(c)
+    _, out := pair(sess)
+    return out
+}
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(content), 0o600))
 
@@ -1011,7 +1025,7 @@ func logged(c fiber.Ctx) {
 	data, err := os.ReadFile(filepath.Join(dir, "main.go")) // #nosec G304
 	require.NoError(t, err)
 	result := string(data)
-	assert.Equal(t, 4, strings.Count(result, fmt.Sprintf(sessionReleaseNote, "sess")))
+	assert.Equal(t, 6, strings.Count(result, fmt.Sprintf(sessionReleaseNote, "sess")))
 	assert.Equal(t, 1, strings.Count(result, "defer sess.Release()"))
 	assert.Contains(t, result, "\tdefer sess.Release() // Important: Manual cleanup required\n\tgo println(sess.ID())\n")
 }
