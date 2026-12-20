@@ -143,3 +143,33 @@ func register(app *fiber.App, path string) {
 	_, err := parser.ParseFile(token.NewFileSet(), "", content, 0)
 	require.NoError(t, err)
 }
+
+// An import of path that a variable hides gets a second import with a name of its own.
+func Test_MigrateFaviconConfig_PathImportShadowed(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"net/http"
+	"path"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/favicon"
+)
+
+var root = path.Join("/", "public")
+
+func register(app *fiber.App, path string) {
+	app.Use(favicon.New(favicon.Config{File: path, FileSystem: http.Dir("./public")}))
+}
+`)
+
+	require.NoError(t, v3.MigrateFaviconConfig(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `File: pathpkg.Clean("/" + path)[1:]`)
+	assert.Contains(t, content, "\tpathpkg \"path\"\n")
+	assert.Contains(t, content, "var root = path.Join(\"/\", \"public\")\n")
+}

@@ -121,9 +121,9 @@ func (f *fsPaths) fsPath(file ast.Expr, dir bool) {
 		name := f.path
 		if name == "" {
 			name, f.needPath = "path", true
-			if f.shadowed("path") {
-				name, f.pathAlias = "pathpkg", "pathpkg"
-			}
+		}
+		if f.shadowed(name) {
+			name, f.needPath, f.pathAlias = "pathpkg", true, "pathpkg"
 		}
 		f.src.replace(file, name+`.Clean("/" + `+text+`)[1:]`)
 		return
