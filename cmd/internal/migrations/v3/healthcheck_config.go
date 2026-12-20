@@ -23,7 +23,11 @@ const healthcheckUseNote = "// TODO: v3 serves one probe per route: register app
 // healthcheckVarNote is put above the liveness route that replaces a Use of the
 // healthcheck with a config the migration cannot take apart.
 const healthcheckVarNote = "// TODO: v3 serves one probe per route: this keeps the liveness probe of %s; " +
-	"register the readiness probe with app.Get(%s.ReadinessEndpoint, healthcheck.New(...))"
+	"register the readiness probe with app.Get(%s, healthcheck.New(...))"
+
+// healthcheckEndpointNote is put above the routes of a config whose endpoint may be empty, which
+// v2 read as its default.
+const healthcheckEndpointNote = "// TODO: v2 served %s.%s for an empty %[2]s, where v3 serves the path as it is"
 
 // healthcheckConfigNote is put above a v2 config of the healthcheck that is not used where the
 // migration can split it: it keeps the liveness probe only.
@@ -143,7 +147,11 @@ func migrateHealthcheckContent(content string) string {
 			if prefix != "" {
 				path = joinPath(prefix, path)
 			}
-			note := fmt.Sprintf(healthcheckVarNote, src.text(newCall.Args[0]), hc)
+			readyPath := hc + ".ReadinessEndpoint"
+			if prefix != "" {
+				readyPath = joinPath(prefix, readyPath)
+			}
+			note := fmt.Sprintf(healthcheckVarNote, src.text(newCall.Args[0]), readyPath)
 			src.replace(stmt, fmt.Sprintf("%s%s\n%s%s.Get(%s, %s)%s", lead, note, indent, recv, path, src.text(newCall), trail))
 			return false
 		default:
@@ -153,6 +161,17 @@ func migrateHealthcheckContent(content string) string {
 
 		live := healthcheckRoute{endpoint: hc + ".LivenessEndpoint"}
 		ready := healthcheckRoute{endpoint: hc + ".ReadinessEndpoint"}
+		notes := ""
+		endpoint := func(v ast.Expr, def, field string) string {
+			s, ok := stringValue(v)
+			if ok && s == "" {
+				return def
+			}
+			if !ok {
+				notes += fmt.Sprintf(healthcheckEndpointNote, hc, field) + "\n" + indent
+			}
+			return src.text(v)
+		}
 		if lit != nil {
 			for _, e := range lit.Elts {
 				kv, ok := e.(*ast.KeyValueExpr)
@@ -163,9 +182,9 @@ func migrateHealthcheckContent(content string) string {
 				value := src.text(kv.Value)
 				switch {
 				case key != nil && key.Name == "LivenessEndpoint":
-					live.endpoint = value
+					live.endpoint = endpoint(kv.Value, live.endpoint, key.Name)
 				case key != nil && key.Name == "ReadinessEndpoint":
-					ready.endpoint = value
+					ready.endpoint = endpoint(kv.Value, ready.endpoint, key.Name)
 				case key != nil && key.Name == "LivenessProbe":
 					live.fields = append(live.fields, "Probe: "+value)
 				case key != nil && key.Name == "ReadinessProbe":
@@ -176,7 +195,7 @@ func migrateHealthcheckContent(content string) string {
 				}
 			}
 		}
-		src.replace(stmt, lead+live.text(recv, prefix, hc, indent)+"\n"+indent+ready.text(recv, prefix, hc, indent)+trail)
+		src.replace(stmt, lead+notes+live.text(recv, prefix, hc, indent)+"\n"+indent+ready.text(recv, prefix, hc, indent)+trail)
 		return false
 	})
 

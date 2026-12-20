@@ -351,7 +351,7 @@ func setup(app *fiber.App, cfg healthcheck.Config) {
 	app.Use(basicauth.New())
 	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
 	app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
-	// TODO: v3 serves one probe per route: this keeps the liveness probe of cfg; register the readiness probe with app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...))
+	// TODO: v3 serves one probe per route: this keeps the liveness probe of cfg; register the readiness probe with app.Get("/ops"+healthcheck.ReadinessEndpoint, healthcheck.New(...))
 	app.Get("/ops"+healthcheck.LivenessEndpoint, healthcheck.New(cfg))
 }
 `, readFile(t, file))
@@ -519,4 +519,39 @@ func setup(app *fiber.App, cfg settings) {
 	// TODO: v3 serves one probe per route: register app.Get(healthcheck.LivenessEndpoint, healthcheck.New(...)) and app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(...)) instead of this Use
 	app.Use(prefix, healthcheck.New())
 `)
+}
+
+// v2 served the default endpoint for an empty one: an empty literal keeps the default, and a
+// value the file does not show gets a note.
+func Test_MigrateHealthcheckConfig_EmptyEndpoint(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func setup(app *fiber.App, ready string) {
+	app.Use(healthcheck.New(healthcheck.Config{LivenessEndpoint: "", ReadinessEndpoint: ready}))
+}
+`)
+
+	require.NoError(t, v3.MigrateHealthcheckConfig(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	assert.Equal(t, `package main
+
+import (
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func setup(app *fiber.App, ready string) {
+	// TODO: v2 served healthcheck.ReadinessEndpoint for an empty ReadinessEndpoint, where v3 serves the path as it is
+	app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
+	app.Get(ready, healthcheck.New())
+}
+`, readFile(t, file))
 }
