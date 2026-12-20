@@ -656,29 +656,53 @@ type loggerIndex struct {
 	// results are the types that the functions of the app return, "T" or "*T" of a type of their
 	// package, by packageKey
 	results map[string]map[string]string
-	// pkgNames are the names of the packages of the app, but test packages, by directory
-	pkgNames map[string]string
-	module   string // the module path of the app
+	pkgs    modulePackages
 }
 
 // packageOf returns the packageKey of the package of the module that path imports, and its name.
 func (x *loggerIndex) packageOf(path string) (string, string) {
-	var dir string
-	switch {
-	case x.module == "":
-		return "", ""
-	case path == x.module:
-		dir = "."
-	case strings.HasPrefix(path, x.module+"/"):
-		dir = filepath.FromSlash(strings.TrimPrefix(path, x.module+"/"))
-	default:
-		return "", ""
-	}
-	name, ok := x.pkgNames[dir]
+	dir, name, ok := x.pkgs.packageOf(path)
 	if !ok {
 		return "", ""
 	}
 	return packageKey(dir, name), name
+}
+
+// modulePackages are the names that the packages of the module in a directory declare.
+type modulePackages struct {
+	names  map[string]string // by directory, but test packages
+	module string            // the module path, "" without a go.mod
+}
+
+func newModulePackages(cwd string) modulePackages {
+	m := modulePackages{names: map[string]string{}}
+	if data, err := os.ReadFile(filepath.Join(cwd, "go.mod")); err == nil { // #nosec G304 -- the go.mod of the project
+		m.module = modfile.ModulePath(data)
+	}
+	return m
+}
+
+// record notes the package name that the file at rel declares.
+func (m modulePackages) record(rel, name string) {
+	if !strings.HasSuffix(name, "_test") {
+		m.names[filepath.Dir(rel)] = name
+	}
+}
+
+// packageOf returns the directory of the package of the module that path imports, and its name.
+func (m modulePackages) packageOf(path string) (dir, name string, ok bool) {
+	switch {
+	case m.module == "":
+		return "", "", false
+	case path == m.module:
+		dir = "."
+	case strings.HasPrefix(path, m.module+"/"):
+		dir = filepath.FromSlash(strings.TrimPrefix(path, m.module+"/"))
+	default:
+		return "", "", false
+	}
+	name, ok = m.names[dir]
+	return dir, name, ok
 }
 
 // loggerMembers returns the types of the app that have a member named Logger, and what the loggers
@@ -686,10 +710,7 @@ func (x *loggerIndex) packageOf(path string) (string, string) {
 func loggerMembers(cwd string) (*loggerIndex, error) {
 	idx := &loggerIndex{
 		members: map[string]map[string]typeMembers{}, results: map[string]map[string]string{},
-		pkgNames: map[string]string{},
-	}
-	if data, err := os.ReadFile(filepath.Join(cwd, "go.mod")); err == nil { // #nosec G304 -- the go.mod of the project
-		idx.module = modfile.ModulePath(data)
+		pkgs: newModulePackages(cwd),
 	}
 	members := idx.members
 	set := func(pkg, typ string, update func(*typeMembers)) {
@@ -709,9 +730,7 @@ func loggerMembers(cwd string) (*loggerIndex, error) {
 		}
 		dir := filepath.Dir(rel)
 		pkg := packageKey(dir, file.Name.Name)
-		if !strings.HasSuffix(file.Name.Name, "_test") {
-			idx.pkgNames[dir] = file.Name.Name
-		}
+		idx.pkgs.record(rel, file.Name.Name)
 		importName := func(re *regexp.Regexp) string {
 			src := &sourceEdits{file: file}
 			return src.importName(re)

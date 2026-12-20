@@ -293,3 +293,48 @@ func TestAPI(t *testing.T) {
 }
 `, readFile(t, filepath.Join(dir, "tests", "api_test.go")))
 }
+
+// An app is known by the name its package declares, from a variable a function of its package
+// made, and through parentheses.
+func Test_MigrateAppTestConfig_PackageNameAndMadeVar(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.25\n",
+		"internal/httpserver/server.go": `package server
+
+import "github.com/gofiber/fiber/v3"
+
+func New() *fiber.App { return fiber.New() }
+`,
+		"internal/httpserver/default.go": `package server
+
+var Default = New()
+`,
+		"tests/api_test.go": `package tests
+
+import (
+	"net/http/httptest"
+	"testing"
+
+	"example.com/app/internal/httpserver"
+)
+
+func TestAPI(t *testing.T) {
+	req := httptest.NewRequest("GET", "/", nil)
+	_, _ = server.New().Test(req, 500)
+	_, _ = server.Default.Test(req, 500)
+	_, _ = (server.New)().Test(req, 500)
+}
+`,
+	})
+
+	require.NoError(t, v3.MigrateAppTestConfig(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	cfg := "fiber.TestConfig{Timeout: time.Duration(500) * time.Millisecond, FailOnTimeout: true}"
+	content := readFile(t, filepath.Join(dir, "tests", "api_test.go"))
+	assert.Contains(t, content, "\t_, _ = server.New().Test(req, "+cfg+")\n")
+	assert.Contains(t, content, "\t_, _ = server.Default.Test(req, "+cfg+")\n")
+	assert.Contains(t, content, "\t_, _ = (server.New)().Test(req, "+cfg+")\n")
+}

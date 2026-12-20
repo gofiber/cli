@@ -140,6 +140,9 @@ type appSources struct {
 	funcs  map[string]appResults
 	vars   map[string]bool // as pkg.Name
 	fields map[string]bool
+	// made maps a variable of a package to the function of its package whose call it is
+	made map[string]string
+	pkgs modulePackages
 }
 
 // appResults are the number of results of a function, and the index of each that is an
@@ -152,23 +155,28 @@ type appResults struct {
 // projectAppSources returns what the Go files under cwd that import Fiber declare to give
 // an app of Fiber, the files that the filters of the migration leave out included.
 func projectAppSources(cwd string) (*appSources, error) {
-	srcs := &appSources{funcs: map[string]appResults{}, vars: map[string]bool{}, fields: map[string]bool{}}
-	if err := internal.ReadGoFiles(cwd, func(_, content string) {
-		if !importsFiber(content) {
-			return
-		}
+	srcs := &appSources{
+		funcs: map[string]appResults{}, vars: map[string]bool{}, fields: map[string]bool{},
+		made: map[string]string{}, pkgs: newModulePackages(cwd),
+	}
+	if err := internal.ReadGoFiles(cwd, func(rel, content string) {
 		if src, ok := parseForEdits(content); ok {
-			if fiber := src.importName(renameFiberPath); fiber != "" {
-				srcs.add(src.file, fiber)
-			}
+			srcs.pkgs.record(rel, src.file.Name.Name)
+			srcs.add(src.file, src.importName(renameFiberPath))
 		}
 	}); err != nil {
 		return nil, fmt.Errorf("find the apps of fiber of the project: %w", err)
 	}
+	for v, fn := range srcs.made {
+		if res, ok := srcs.funcs[fn]; ok && res.n == 1 {
+			srcs.vars[v] = true
+		}
+	}
 	return srcs, nil
 }
 
-// add records what file, which names Fiber fiber, declares to give an app.
+// add records what file, which names Fiber fiber, or "" when it does not import it, declares to
+// give an app.
 func (a *appSources) add(file *ast.File, fiber string) {
 	pkg := file.Name.Name
 	isApp := func(t ast.Expr) bool {
@@ -203,9 +211,16 @@ func (a *appSources) add(file *ast.File, fiber string) {
 					continue
 				}
 				for i, name := range vs.Names {
-					made := len(vs.Values) == len(vs.Names) && isFiberNewCall(vs.Values[i], fiber)
-					if (vs.Type != nil && isApp(vs.Type)) || made {
+					var value ast.Expr
+					if len(vs.Values) == len(vs.Names) {
+						value = vs.Values[i]
+					}
+					if (vs.Type != nil && isApp(vs.Type)) || isFiberNewCall(value, fiber) {
 						a.vars[pkg+"."+name.Name] = true
+					} else if call, ok := value.(*ast.CallExpr); ok {
+						if fn, ok := call.Fun.(*ast.Ident); ok {
+							a.made[pkg+"."+name.Name] = pkg + "." + fn.Name
+						}
 					}
 				}
 			}
@@ -253,6 +268,9 @@ func newAppResolver(file *ast.File, srcs *appSources) *appResolver {
 			continue
 		}
 		name := packageNameOf(path)
+		if _, declared, ok := srcs.pkgs.packageOf(path); ok {
+			name = declared
+		}
 		local := name
 		if spec.Name != nil {
 			local = spec.Name.Name
@@ -328,7 +346,7 @@ func (r *appResolver) isApp(e ast.Expr) bool {
 // callKey returns the key of appSources.funcs that call calls: pkg.Name for a function of an
 // imported package, .Name for a method.
 func (r *appResolver) callKey(call *ast.CallExpr) string {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
 	if !ok {
 		return ""
 	}
