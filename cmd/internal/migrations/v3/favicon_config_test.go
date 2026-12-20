@@ -2,6 +2,8 @@ package v3_test
 
 import (
 	"bytes"
+	"go/parser"
+	"go/token"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -110,4 +112,32 @@ func register(app *fiber.App, icon string) {
 	app.Use(favicon.New(favicon.Config{File: "", FileSystem: assets}))
 }
 `, readFile(t, file))
+}
+
+// A variable named path hides the package: the import gets a name of its own.
+func Test_MigrateFaviconConfig_PathShadowed(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"net/http"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/favicon"
+)
+
+func register(app *fiber.App, path string) {
+	app.Use(favicon.New(favicon.Config{File: path, FileSystem: http.Dir("./public")}))
+}
+`)
+
+	require.NoError(t, v3.MigrateFaviconConfig(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `File: pathpkg.Clean("/" + path)[1:]`)
+	assert.Contains(t, content, "\tpathpkg \"path\"\n")
+	_, err := parser.ParseFile(token.NewFileSet(), "", content, 0)
+	require.NoError(t, err)
 }

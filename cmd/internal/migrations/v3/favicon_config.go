@@ -79,7 +79,7 @@ func migrateFaviconContent(content string) string {
 		out = addImport(out, pkgStrings)
 	}
 	if f.needPath {
-		out = addImport(out, "path")
+		out = addImportSpec(out, f.pathAlias, "path")
 	}
 	return out
 }
@@ -91,6 +91,7 @@ var pathPkgPath = regexp.MustCompile(`^path$`)
 type fsPaths struct {
 	src                   *sourceEdits
 	strings, path         string // the names of the imports, "" when the file has none
+	pathAlias             string // the name the new import of path gets, "" for none
 	needStrings, needPath bool
 }
 
@@ -120,6 +121,9 @@ func (f *fsPaths) fsPath(file ast.Expr, dir bool) {
 		name := f.path
 		if name == "" {
 			name, f.needPath = "path", true
+			if f.shadowed("path") {
+				name, f.pathAlias = "pathpkg", "pathpkg"
+			}
 		}
 		f.src.replace(file, name+`.Clean("/" + `+text+`)[1:]`)
 		return
@@ -129,6 +133,18 @@ func (f *fsPaths) fsPath(file ast.Expr, dir bool) {
 		name, f.needStrings = pkgStrings, true
 	}
 	f.src.replace(file, name+`.TrimPrefix(`+text+`, "/")`)
+}
+
+// shadowed reports whether the file declares something named name, which hides a package of
+// that name where it is in scope. It needs a file parsed with parseForEditsResolved.
+func (f *fsPaths) shadowed(name string) bool {
+	found := false
+	ast.Inspect(f.src.file, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		found = found || (ok && id.Name == name && id.Obj != nil)
+		return !found
+	})
+	return found
 }
 
 // isHTTPFileSystem reports whether e is a variable or parameter the file declares as an
