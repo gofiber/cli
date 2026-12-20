@@ -406,7 +406,7 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 		return
 	}
 	if !ok {
-		// A variable the read declares, which the function asserts later, stays an any.
+		// A variable the read declares, which the function asserts or sets later, stays an any.
 		var name *ast.Ident
 		switch p := parents[outer].(type) {
 		case *ast.AssignStmt:
@@ -420,7 +420,7 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 				name = p.Names[i]
 			}
 		}
-		if name != nil && assertedIn(enclosingFuncOf(parents, call), name.Name) {
+		if fn := enclosingFuncOf(parents, call); name != nil && (assertedIn(fn, name.Name) || assignedIn(fn, name.Name)) {
 			read = "any(" + read + ")"
 		}
 		src.replace(call, read)

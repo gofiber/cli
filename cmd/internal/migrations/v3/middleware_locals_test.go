@@ -706,6 +706,9 @@ func handler(c fiber.Ctx) error {
 	if got := c.Locals("requestid"); got != nil {
 		return nil
 	}
+	again := c.Locals("requestid")
+	again = c.Locals("other")
+	_ = again
 	return nil
 }
 `)
@@ -720,4 +723,5 @@ func handler(c fiber.Ctx) error {
 	assert.Contains(t, content, "\th := csrf.HandlerFromContext(c)\n")
 	// Only a variable the function asserts stays an any: a nil check fails to compile instead.
 	assert.Contains(t, content, "\tif got := requestid.FromContext(c); got != nil {\n")
+	assert.Contains(t, content, "\tagain := any(requestid.FromContext(c))\n")
 }
