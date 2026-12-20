@@ -50,6 +50,28 @@ func SetFileFilters(include, exclude []string) {
 	fileFilterMu.Unlock()
 }
 
+// FileIncluded reports whether the include and exclude filters let a migration change the
+// file at rel, relative to the migrated directory.
+func FileIncluded(rel string) bool {
+	fileFilterMu.RLock()
+	include := fileIncludePatterns
+	exclude := fileExcludePatterns
+	fileFilterMu.RUnlock()
+	if len(include) > 0 && !matchPatternList(rel, include) {
+		return false
+	}
+	return len(exclude) == 0 || !matchPatternList(rel, exclude)
+}
+
+// SkipDir reports whether a migration of root leaves out the directory at path: vendor and,
+// as the go command does, testdata and those whose name starts with . or _.
+func SkipDir(root, path, name string) bool {
+	if name == vendorDir {
+		return true
+	}
+	return path != root && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_"))
+}
+
 // SkippedFile is a Go file that ChangeFileContent left as it was, because the
 // rewrite of it produced code that does not parse.
 type SkippedFile struct {
@@ -120,8 +142,7 @@ func ChangeFileContentWithPath(cwd string, processorFn func(rel, content string)
 			return err
 		}
 
-		// Skip directories named "vendor"
-		if info.IsDir() && info.Name() == vendorDir {
+		if info.IsDir() && SkipDir(cwd, path, info.Name()) {
 			return filepath.SkipDir
 		}
 
@@ -134,14 +155,7 @@ func ChangeFileContentWithPath(cwd string, processorFn func(rel, content string)
 		if err != nil {
 			rel = path
 		}
-		fileFilterMu.RLock()
-		include := fileIncludePatterns
-		exclude := fileExcludePatterns
-		fileFilterMu.RUnlock()
-		if len(include) > 0 && !matchPatternList(rel, include) {
-			return nil
-		}
-		if len(exclude) > 0 && matchPatternList(rel, exclude) {
+		if !FileIncluded(rel) {
 			return nil
 		}
 		fileContent, err := os.ReadFile(path) // #nosec G304
@@ -181,7 +195,7 @@ func ReadGoFiles(cwd string, fn func(rel, content string)) error {
 		if err != nil {
 			return err
 		}
-		if info.IsDir() && info.Name() == vendorDir {
+		if info.IsDir() && SkipDir(cwd, path, info.Name()) {
 			return filepath.SkipDir
 		}
 		if info.IsDir() || !strings.HasSuffix(info.Name(), ".go") {

@@ -95,27 +95,49 @@ func replaceRequirements(goMod, repl string) string {
 }
 
 // goModFiles returns the go.mod of the project in cwd, which has to exist, followed
-// by those of the modules nested in it. Vendor directories are skipped.
+// by those of the modules nested in it whose Go files the migration changes: a module
+// whose Go files the filters all leave out stays, as do those of the directories it skips.
 func goModFiles(cwd string) ([]string, error) {
 	root := filepath.Join(cwd, "go.mod")
 	if _, err := os.Stat(root); err != nil {
 		return nil, fmt.Errorf("read %s: %w", root, err)
 	}
-	files := []string{root}
+	var nested []string
+	goFiles := map[string]bool{} // path -> whether the filters let it change
 	err := filepath.WalkDir(cwd, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == "vendor" {
-			return filepath.SkipDir
+		if d.IsDir() {
+			if internal.SkipDir(cwd, path, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
 		}
-		if !d.IsDir() && d.Name() == "go.mod" && path != root {
-			files = append(files, path)
+		if d.Name() == "go.mod" && path != root {
+			nested = append(nested, path)
+		}
+		if strings.HasSuffix(d.Name(), ".go") {
+			rel, err := filepath.Rel(cwd, path)
+			goFiles[path] = err == nil && internal.FileIncluded(rel)
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("walk %s: %w", cwd, err)
+	}
+	files := []string{root}
+	for _, mod := range nested {
+		prefix := filepath.Dir(mod) + string(filepath.Separator)
+		holds, changes := false, false
+		for path, included := range goFiles {
+			if strings.HasPrefix(path, prefix) {
+				holds, changes = true, changes || included
+			}
+		}
+		if changes || !holds {
+			files = append(files, mod)
+		}
 	}
 	return files, nil
 }

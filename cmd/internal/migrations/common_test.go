@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gofiber/cli/cmd/internal"
 	"github.com/gofiber/cli/cmd/internal/migrations"
 )
 
@@ -184,4 +185,39 @@ exclude(
 	github.com/gofiber/fiber/v2 v2.52.15
 )
 `, readFile(t, filepath.Join(dir, "go.mod")))
+}
+
+// A nested module moves only with Go files of it that the filters let change, and, as for the
+// go command, the modules in testdata and in directories starting with . or _ stay.
+func Test_MigrateGoPkgs_NestedModulesLeftOut(t *testing.T) {
+	dir := t.TempDir()
+	v2Mod := func(name string) string {
+		return "module " + name + "\n\ngo 1.22\n\nrequire github.com/gofiber/fiber/v2 v2.52.16\n"
+	}
+	src := "package main\n\nimport _ \"github.com/gofiber/fiber/v2\"\n"
+	files := map[string]string{
+		"go.mod":                 v2Mod("example"),
+		"main.go":                src,
+		"tools/go.mod":           v2Mod("example/tools"),
+		"tools/main.go":          src,
+		"testdata/mod/go.mod":    v2Mod("fixture"),
+		"testdata/mod/main.go":   src,
+		"_examples/hello/go.mod": v2Mod("hello"),
+		".cache/mod/go.mod":      v2Mod("cached"),
+	}
+	for name, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	}
+
+	internal.SetFileFilters(nil, []string{filepath.Join("tools", "*")})
+	defer internal.SetFileFilters(nil, nil)
+	require.NoError(t, migrations.MigrateGoPkgs(newCmd(&bytes.Buffer{}), dir, nil, semver.MustParse("3.8.0")))
+
+	assert.Contains(t, readFile(t, filepath.Join(dir, "go.mod")), "github.com/gofiber/fiber/v3 v3.8.0")
+	for _, name := range []string{"tools/go.mod", "testdata/mod/go.mod", "_examples/hello/go.mod", ".cache/mod/go.mod"} {
+		assert.Equal(t, files[name], readFile(t, filepath.Join(dir, filepath.FromSlash(name))), name)
+	}
+	assert.Equal(t, src, readFile(t, filepath.Join(dir, "testdata", "mod", "main.go")))
 }
