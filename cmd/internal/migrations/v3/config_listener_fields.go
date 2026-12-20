@@ -98,11 +98,12 @@ type listenCall struct {
 
 // listenerFile is what a file holds of listener settings and of Listen calls.
 type listenerFile struct {
-	src   *sourceEdits
-	fiber string
-	sites []*listenerSite
-	calls []*listenCall
-	test  bool
+	src     *sourceEdits
+	parents map[ast.Node]ast.Node
+	fiber   string
+	sites   []*listenerSite
+	calls   []*listenCall
+	test    bool
 }
 
 // listenerGroup is what the files of a package hold of the settings of apps listened in another
@@ -242,7 +243,11 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 				return true, ""
 			}
 			kv := s.lit.Elts[i].(*ast.KeyValueExpr) //nolint:errcheck,forcetypeassert // dropped holds key-value elements only
-			return true, note(old, listenerSetting{field: newListenerField(old), value: f.src.text(kv.Value)})
+			text := note(old, listenerSetting{field: newListenerField(old), value: f.src.text(kv.Value)})
+			if id, ok := kv.Value.(*ast.Ident); ok && text != "" {
+				f.keepRead(s.lit, id.Name)
+			}
+			return true, text
 		})
 		for _, c := range f.calls {
 			if s.direct != nil && c.call == s.direct {
@@ -268,6 +273,46 @@ func (f *listenerFile) migrate(g *listenerGroup, anyReceivers bool) string {
 		out = addImport(out, fiberV3Path)
 	}
 	return out
+}
+
+// keepRead reads the local variable name in front of the statement of lit, whose field that
+// read it became a note: a variable that is only set does not compile.
+func (f *listenerFile) keepRead(lit *ast.CompositeLit, name string) {
+	var stmt ast.Node
+	for n := ast.Node(lit); n != nil; n = f.parents[n] {
+		switch p := f.parents[n].(type) {
+		case *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
+			if stmt == nil {
+				stmt = n
+			}
+		case *ast.FuncDecl, *ast.FuncLit:
+			if stmt != nil && declares(p, name) {
+				f.src.insertAt(stmt.Pos(), "_ = "+name+"\n"+f.src.lineIndent(stmt))
+			}
+			return
+		}
+	}
+}
+
+// declares reports whether fn declares a variable name, other than as a parameter.
+func declares(fn ast.Node, name string) bool {
+	isName := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	found := false
+	ast.Inspect(fn, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			found = found || (n.Tok == token.DEFINE && slices.ContainsFunc(n.Lhs, isName))
+		case *ast.ValueSpec:
+			found = found || slices.ContainsFunc(n.Names, func(id *ast.Ident) bool { return id.Name == name })
+		case *ast.RangeStmt:
+			found = found || (n.Tok == token.DEFINE && ((n.Key != nil && isName(n.Key)) || (n.Value != nil && isName(n.Value))))
+		}
+		return !found
+	})
+	return found
 }
 
 func newListenerField(old string) string {
@@ -363,6 +408,7 @@ func analyzeListenerFile(rel, content string) *listenerFile {
 	}
 
 	parents := src.parents()
+	f.parents = parents
 	enclosingFunc := func(n ast.Node) ast.Node {
 		for p := parents[n]; p != nil; p = parents[p] {
 			switch p.(type) {

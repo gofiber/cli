@@ -666,7 +666,6 @@ func run() {
 	prefork := true
 	app := fiber.New(fiber.Config{Prefork: prefork})
 	prefork = false
-	_ = prefork
 	app.Listen(":3000")
 }
 
@@ -687,7 +686,9 @@ func decide() bool { return true }
 	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, "\t// TODO: migrate Prefork: prefork (EnablePrefork: prefork in the fiber.ListenConfig of this app's Listen)\n")
+	// The note is the only read left of prefork: a blank read keeps the function compiling.
+	assert.Contains(t, content, "\t// TODO: migrate Prefork: prefork (EnablePrefork: prefork in the fiber.ListenConfig of this app's Listen)\n"+
+		"\t_ = prefork\n\tapp := fiber.New(fiber.Config{})\n\tprefork = false\n")
 	assert.Contains(t, content, "\tapp.Listen(\":3000\")\n")
 	assert.Contains(t, content, "\tapp.Listen(\":3001\", fiber.ListenConfig{EnablePrefork: prefork})\n")
 	assert.Contains(t, content, "\t// TODO: migrate Prefork: decide() (EnablePrefork: decide() in the fiber.ListenConfig of this app's Listen)\n")
