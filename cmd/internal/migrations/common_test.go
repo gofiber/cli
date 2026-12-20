@@ -150,3 +150,38 @@ exclude (
 exclude github.com/gofiber/fiber/v2 v2.52.13
 `, readFile(t, filepath.Join(dir, "go.mod")))
 }
+
+// A block opens with its parenthesis written right behind the keyword too.
+func Test_MigrateGoPkgs_BlockWithoutSpace(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte(`module example
+
+go 1.22
+
+require(
+	github.com/gofiber/fiber/v2 v2.52.16
+)
+
+exclude(
+	github.com/gofiber/fiber/v2 v2.52.15
+)
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, migrations.MigrateGoPkgs(newCmd(&buf), dir, nil, semver.MustParse("3.8.0")))
+
+	assert.Equal(t, `module example
+
+go 1.22
+
+require(
+	github.com/gofiber/fiber/v3 v3.8.0
+)
+
+exclude(
+	github.com/gofiber/fiber/v2 v2.52.15
+)
+`, readFile(t, filepath.Join(dir, "go.mod")))
+}

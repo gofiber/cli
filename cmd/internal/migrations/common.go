@@ -85,8 +85,8 @@ func replaceRequirements(goMod, repl string) string {
 			} else if block == "require" {
 				lines[i] = pkgRegex.ReplaceAllString(line, repl)
 			}
-		case len(fields) == 2 && fields[1] == "(":
-			block = fields[0]
+		case len(fields) <= 2 && strings.HasSuffix(code, "("):
+			block = strings.TrimSpace(strings.TrimSuffix(code, "("))
 		case len(fields) > 0 && fields[0] == "require":
 			lines[i] = pkgRegex.ReplaceAllString(line, repl)
 		}
