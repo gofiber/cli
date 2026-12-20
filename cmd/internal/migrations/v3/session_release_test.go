@@ -954,3 +954,64 @@ func handler(c fiber.Ctx) error {
 	require.NoError(t, err)
 	assert.Equal(t, 1, strings.Count(string(data), "defer sess.Release()"))
 }
+
+func Test_MigrateSessionRelease_EscapingSessionShapes(t *testing.T) {
+	t.Parallel()
+
+	dir := setupTestModule(t)
+	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
+
+	content := `package main
+
+import (
+    "github.com/gofiber/fiber/v3"
+    "github.com/gofiber/fiber/v3/middleware/session"
+)
+
+var store = session.NewStore()
+
+type holder struct{ s *session.Session }
+
+func wrap(s *session.Session) *holder { return &holder{s: s} }
+
+func held(c fiber.Ctx) (*holder, error) {
+    sess, err := store.Get(c)
+    if err != nil {
+        return nil, err
+    }
+    h := &holder{s: sess}
+    return h, nil
+}
+
+func wrapped(c fiber.Ctx) *holder {
+    sess, _ := store.Get(c)
+    w := wrap(sess)
+    return w
+}
+
+func sent(c fiber.Ctx, ch chan *session.Session) {
+    sess, _ := store.Get(c)
+    ch <- sess
+}
+
+func started(c fiber.Ctx) {
+    sess, _ := store.Get(c)
+    go sess.Save()
+}
+
+func logged(c fiber.Ctx) {
+    sess, _ := store.Get(c)
+    go println(sess.ID())
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(content), 0o600))
+
+	require.NoError(t, MigrateSessionRelease(&cobra.Command{}, dir, nil, nil))
+
+	data, err := os.ReadFile(filepath.Join(dir, "main.go")) // #nosec G304
+	require.NoError(t, err)
+	result := string(data)
+	assert.Equal(t, 4, strings.Count(result, fmt.Sprintf(sessionReleaseNote, "sess")))
+	assert.Equal(t, 1, strings.Count(result, "defer sess.Release()"))
+	assert.Contains(t, result, "\tdefer sess.Release() // Important: Manual cleanup required\n\tgo println(sess.ID())\n")
+}

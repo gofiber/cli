@@ -196,8 +196,8 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string, packageS
 	return points
 }
 
-// sessionEscapes reports whether body hands the session on beyond its own run: returns it,
-// assigns it, starts a goroutine with it, or returns or assigns a closure that uses it.
+// sessionEscapes reports whether body may hand the session on beyond its own run: returns,
+// assigns or sends it, or something made of it, or starts a goroutine that uses it.
 func sessionEscapes(body *ast.BlockStmt, sess *ast.Ident) bool {
 	escapes := false
 	var stack []ast.Node
@@ -221,13 +221,14 @@ func sessionEscapes(body *ast.BlockStmt, sess *ast.Ident) bool {
 			case *ast.FuncLit:
 				used = true
 			case *ast.GoStmt:
-				escapes = true
-			case *ast.ReturnStmt:
+				// the arguments are read before the goroutine starts, its function in it
+				escapes = used || (id.Pos() >= anc.Call.Fun.Pos() && id.End() <= anc.Call.Fun.End())
+			case *ast.ReturnStmt, *ast.SendStmt:
 				escapes = used
 			case *ast.AssignStmt:
 				child := stack[i+1]
 				at := slices.IndexFunc(anc.Rhs, func(e ast.Expr) bool { return e == child })
-				escapes = used && anc.Tok != token.DEFINE && at >= 0 && !isBlankAt(anc.Lhs, at)
+				escapes = used && at >= 0 && !isBlankAt(anc.Lhs, at)
 			}
 		}
 		return true
