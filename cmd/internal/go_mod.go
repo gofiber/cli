@@ -17,7 +17,7 @@ var ExecCommand = exec.Command
 // RunGoMod executes `go mod tidy` and `go mod download` inside every directory
 // under root that contains a go.mod file referencing github.com/gofiber/fiber,
 // and `go mod vendor` in those of them that already vendor their dependencies.
-// Directories named `vendor` are skipped.
+// The directories SkipDir names are skipped.
 func RunGoMod(root string) error {
 	dirs, err := fiberModuleDirs(root)
 	if err != nil {
@@ -58,14 +58,14 @@ func setGoWorkOffEnv(cmd *exec.Cmd) {
 }
 
 // fiberModuleDirs returns directories under root containing a go.mod file that
-// requires github.com/gofiber/fiber. vendor directories are skipped.
+// requires github.com/gofiber/fiber, outside the directories SkipDir names.
 func fiberModuleDirs(root string) ([]string, error) {
 	var dirs []string
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == vendorDir {
+		if d.IsDir() && SkipDir(root, path, d.Name()) {
 			return filepath.SkipDir
 		}
 		if !d.IsDir() && d.Name() == "go.mod" {

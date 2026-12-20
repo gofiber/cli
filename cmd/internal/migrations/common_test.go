@@ -187,8 +187,8 @@ exclude(
 `, readFile(t, filepath.Join(dir, "go.mod")))
 }
 
-// A nested module moves only with Go files of it that the filters let change, and, as for the
-// go command, the modules in testdata and in directories starting with . or _ stay.
+// A nested module moves only with Go files of it that the filters let change, and the modules
+// in testdata and in directories starting with a dot stay.
 func Test_MigrateGoPkgs_NestedModulesLeftOut(t *testing.T) {
 	dir := t.TempDir()
 	v2Mod := func(name string) string {
@@ -196,14 +196,13 @@ func Test_MigrateGoPkgs_NestedModulesLeftOut(t *testing.T) {
 	}
 	src := "package main\n\nimport _ \"github.com/gofiber/fiber/v2\"\n"
 	files := map[string]string{
-		"go.mod":                 v2Mod("example"),
-		"main.go":                src,
-		"tools/go.mod":           v2Mod("example/tools"),
-		"tools/main.go":          src,
-		"testdata/mod/go.mod":    v2Mod("fixture"),
-		"testdata/mod/main.go":   src,
-		"_examples/hello/go.mod": v2Mod("hello"),
-		".cache/mod/go.mod":      v2Mod("cached"),
+		"go.mod":               v2Mod("example"),
+		"main.go":              src,
+		"tools/go.mod":         v2Mod("example/tools"),
+		"tools/main.go":        src,
+		"testdata/mod/go.mod":  v2Mod("fixture"),
+		"testdata/mod/main.go": src,
+		".cache/mod/go.mod":    v2Mod("cached"),
 	}
 	for name, content := range files {
 		path := filepath.Join(dir, filepath.FromSlash(name))
@@ -216,8 +215,48 @@ func Test_MigrateGoPkgs_NestedModulesLeftOut(t *testing.T) {
 	require.NoError(t, migrations.MigrateGoPkgs(newCmd(&bytes.Buffer{}), dir, nil, semver.MustParse("3.8.0")))
 
 	assert.Contains(t, readFile(t, filepath.Join(dir, "go.mod")), "github.com/gofiber/fiber/v3 v3.8.0")
-	for _, name := range []string{"tools/go.mod", "testdata/mod/go.mod", "_examples/hello/go.mod", ".cache/mod/go.mod"} {
+	for _, name := range []string{"tools/go.mod", "testdata/mod/go.mod", ".cache/mod/go.mod"} {
 		assert.Equal(t, files[name], readFile(t, filepath.Join(dir, filepath.FromSlash(name))), name)
 	}
 	assert.Equal(t, src, readFile(t, filepath.Join(dir, "testdata", "mod", "main.go")))
+}
+
+// Every step skips the same directories: testdata and those starting with a dot stay as they
+// are, and a directory starting with _ migrates like any other.
+func Test_Migrate_StepsAgreeOnSkippedDirs(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	v2Mod := func(name string) string {
+		return "module " + name + "\n\ngo 1.22\n\nrequire github.com/gofiber/fiber/v2 v2.52.16\n"
+	}
+	src := "package main\n\nimport _ \"github.com/gofiber/fiber/v2\"\n"
+	files := map[string]string{
+		"go.mod":                  v2Mod("example"),
+		"main.go":                 src,
+		"_examples/hello/go.mod":  v2Mod("hello"),
+		"_examples/hello/main.go": src,
+		"testdata/mod/go.mod":     v2Mod("fixture"),
+		"testdata/mod/main.go":    src,
+		".cache/mod/go.mod":       v2Mod("cached"),
+	}
+	for name, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	}
+
+	target := semver.MustParse("3.8.0")
+	require.NoError(t, migrations.MigrateGoPkgs(newCmd(&bytes.Buffer{}), dir, nil, target))
+	require.NoError(t, migrations.MigrateGoVersion("1.26.0")(newCmd(&bytes.Buffer{}), dir, nil, target))
+
+	for _, name := range []string{"go.mod", "_examples/hello/go.mod"} {
+		content := readFile(t, filepath.Join(dir, filepath.FromSlash(name)))
+		assert.Contains(t, content, "go 1.26.0\n", name)
+		assert.Contains(t, content, "github.com/gofiber/fiber/v3 v3.8.0", name)
+	}
+	assert.Contains(t, readFile(t, filepath.Join(dir, "_examples", "hello", "main.go")), "github.com/gofiber/fiber/v3")
+	for _, name := range []string{"testdata/mod/go.mod", "testdata/mod/main.go", ".cache/mod/go.mod"} {
+		assert.Equal(t, files[name], readFile(t, filepath.Join(dir, filepath.FromSlash(name))), name)
+	}
 }

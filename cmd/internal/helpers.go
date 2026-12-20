@@ -63,13 +63,13 @@ func FileIncluded(rel string) bool {
 	return len(exclude) == 0 || !matchPatternList(rel, exclude)
 }
 
-// SkipDir reports whether a migration of root leaves out the directory at path: vendor and,
-// as the go command does, testdata and those whose name starts with . or _.
+// SkipDir reports whether a migration of root leaves out the directory at path: vendor,
+// testdata and those whose name starts with a dot.
 func SkipDir(root, path, name string) bool {
 	if name == vendorDir {
 		return true
 	}
-	return path != root && (name == "testdata" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_"))
+	return path != root && (name == "testdata" || strings.HasPrefix(name, "."))
 }
 
 // SkippedFile is a Go file that ChangeFileContent left as it was, because the
@@ -123,7 +123,7 @@ func DrainSkippedFiles(root string) []SkippedFile {
 }
 
 // ChangeFileContent walks through cwd and applies the processorFn to every Go
-// file found. Files in a vendor directory are skipped. It returns true if any
+// file found outside the directories SkipDir names. It returns true if any
 // file content was modified.
 //
 // A rewrite that produces code that does not parse is not written: the file stays
@@ -187,7 +187,7 @@ func ChangeFileContentWithPath(cwd string, processorFn func(rel, content string)
 }
 
 // ReadGoFiles calls fn with the path relative to cwd and the content of every Go file
-// under cwd outside a vendor directory, whatever the include and exclude filters say: the
+// under cwd outside the directories SkipDir names, whatever the include and exclude filters say: the
 // filters choose the files a migration changes, and a step that learns what the project
 // holds reads the files they leave out too.
 func ReadGoFiles(cwd string, fn func(rel, content string)) error {

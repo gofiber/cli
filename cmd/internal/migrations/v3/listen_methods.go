@@ -65,7 +65,7 @@ func projectMethods(cwd string, re *regexp.Regexp) (map[string]bool, error) {
 			return err
 		}
 		if d.IsDir() {
-			if d.Name() == "vendor" {
+			if internal.SkipDir(cwd, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

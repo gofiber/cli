@@ -87,7 +87,7 @@ func migrateTemplateModules(cwd string) (bool, error) {
 			return walkErr
 		}
 		if d.IsDir() {
-			if d.Name() == vendorDirName {
+			if internal.SkipDir(cwd, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

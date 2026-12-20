@@ -25,8 +25,6 @@ var (
 	latestTemplateVersionFn = func(module, major string) string { return latestThirdPartyVersion("template", module, major) }
 )
 
-const vendorDir = "vendor"
-
 const (
 	contribModulePrefix = "github.com/gofiber/contrib/v3/"
 	contribRepoPrefix   = "gofiber/contrib/v3"
@@ -152,7 +150,7 @@ func findContribModules(cwd string) ([]string, error) {
 			return fmt.Errorf("walk path: %w", err)
 		}
 		if d.IsDir() {
-			if d.Name() == vendorDir {
+			if internal.SkipDir(cwd, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -312,7 +310,7 @@ func findThirdPartyModules(cwd, repo string) (map[string]string, error) {
 			return fmt.Errorf("walk path: %w", err)
 		}
 		if d.IsDir() {
-			if d.Name() == vendorDir {
+			if internal.SkipDir(cwd, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

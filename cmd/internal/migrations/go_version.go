@@ -10,10 +10,12 @@ import (
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/modfile"
+
+	"github.com/gofiber/cli/cmd/internal"
 )
 
 // MigrateGoVersion ensures that all go.mod files referencing Fiber declare at
-// least the provided Go version. Vendor directories are skipped.
+// least the provided Go version. The directories internal.SkipDir names are skipped.
 func MigrateGoVersion(minVersion string) func(*cobra.Command, string, *semver.Version, *semver.Version) error {
 	minVer := semver.MustParse(minVersion)
 	return func(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
@@ -88,14 +90,14 @@ func MigrateGoVersionForTarget(cmd *cobra.Command, cwd string, curr, target *sem
 }
 
 // fiberModuleDirs returns directories under root containing a go.mod file that
-// requires github.com/gofiber/fiber. vendor directories are skipped.
+// requires github.com/gofiber/fiber, outside the directories internal.SkipDir names.
 func fiberModuleDirs(root string) ([]string, error) {
 	var dirs []string
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == "vendor" {
+		if d.IsDir() && internal.SkipDir(root, path, d.Name()) {
 			return filepath.SkipDir
 		}
 		if !d.IsDir() && d.Name() == "go.mod" {
