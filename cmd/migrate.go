@@ -111,8 +111,9 @@ func migrateRunE(cmd *cobra.Command, opts MigrateOptions) error {
 	}
 	opts.TargetVersionS = strings.TrimPrefix(opts.TargetVersionS, "v")
 	// Resolve partial/wildcard versions (e.g. "3", "3.*", "3.1", "3.1.x") to the
-	// latest matching release from GitHub. Skip when a target hash is provided so
-	// the pseudo-version base is derived directly from the user-specified version.
+	// latest matching release from GitHub. Skip when a target hash is provided: the
+	// target names only the major of the module, whose version of the commit the
+	// Go module proxy gives.
 	if opts.TargetHash == "" {
 		if constraint, parseErr := partialVersionConstraint(opts.TargetVersionS); parseErr == nil {
 			resolved, resolveErr := LatestFiberVersionForConstraint(constraint)
@@ -128,10 +129,13 @@ func migrateRunE(cmd *cobra.Command, opts MigrateOptions) error {
 	}
 	targetVersion := baseVersion
 	if opts.TargetHash != "" {
-		pv, err := pseudoVersionFromHash("gofiber/fiber", baseVersion, opts.TargetHash)
+		// the version that the Go module proxy gives the commit, of the major of the target
+		path := fiberModulePath(baseVersion.Major())
+		v, err := commitVersion(path, opts.TargetHash)
 		if err != nil {
-			return fmt.Errorf("pseudo version: %w", err)
+			return fmt.Errorf("pseudo version of commit %s of %s: %w", opts.TargetHash, path, err)
 		}
+		pv := strings.TrimPrefix(v, "v")
 		opts.TargetVersionS = pv
 		targetVersion, err = semver.NewVersion(pv)
 		if err != nil {
@@ -202,6 +206,14 @@ func migrateRunE(cmd *cobra.Command, opts MigrateOptions) error {
 		Foreground(termenv.ANSIBrightBlue))
 
 	return nil
+}
+
+// fiberModulePath returns the path of the module of Fiber of a major version.
+func fiberModulePath(major uint64) string {
+	if major < 2 {
+		return "github.com/gofiber/fiber"
+	}
+	return "github.com/gofiber/fiber/v" + strconv.FormatUint(major, 10)
 }
 
 func pseudoVersionFromHash(repo string, base *semver.Version, hash string) (string, error) {

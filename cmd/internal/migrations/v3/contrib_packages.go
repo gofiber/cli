@@ -52,7 +52,7 @@ func MigrateContribPackages(cmd *cobra.Command, cwd string, _, _ *semver.Version
 			return walkErr
 		}
 		if d.IsDir() {
-			if d.Name() == "vendor" {
+			if internal.SkipDir(cwd, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

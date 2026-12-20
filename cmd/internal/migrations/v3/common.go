@@ -3,16 +3,41 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"go/scanner"
+	"go/token"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gofiber/cli/cmd/internal"
 )
 
 var (
 	hexRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	b64Re = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=?$`)
 )
+
+// commentRanges returns the offsets of the comments of src, a piece of Go code, from the start
+// of each comment to its end.
+func commentRanges(src string) [][2]int {
+	fset := token.NewFileSet()
+	file := fset.AddFile("", fset.Base(), len(src))
+	var s scanner.Scanner
+	s.Init(file, []byte(src), nil, scanner.ScanComments)
+	var ranges [][2]int
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			return ranges
+		}
+		if tok == token.COMMENT {
+			start := file.Offset(pos)
+			ranges = append(ranges, [2]int{start, start + len(lit)})
+		}
+	}
+}
 
 func isIdentifierChar(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
@@ -173,6 +198,7 @@ func replaceField(src, field string, fn func(indent, val, comma, comment, newlin
 
 func replaceFieldImpl(src, field string, unquote bool, fn func(indent, val, comma, comment, newline string) string) string {
 	re := regexp.MustCompile(regexp.QuoteMeta(field) + `:\s*`)
+	comments := commentRanges(src)
 	var b strings.Builder
 	pos := 0
 
@@ -183,6 +209,18 @@ func replaceFieldImpl(src, field string, unquote bool, fn func(indent, val, comm
 		}
 		loc[0] += pos
 		loc[1] += pos
+		// the name in a comment, such as the note of an earlier run, or the end of a longer
+		// name is no field
+		if (loc[0] > 0 && isIdentifierChar(src[loc[0]-1])) || slices.ContainsFunc(comments, func(r [2]int) bool {
+			return loc[0] >= r[0] && loc[0] < r[1]
+		}) {
+			// past the name and its colon only: the white space behind them may hold the
+			// indentation of the next field
+			end := loc[0] + len(field) + 1
+			b.WriteString(src[pos:end]) //nolint:errcheck // WriteString never returns an error
+			pos = end
+			continue
+		}
 
 		start := loc[0]
 		valStart := loc[1]
@@ -426,8 +464,6 @@ func extractCall(src string, start int) (int, string) {
 // the opening delimiter at the start position. Start must point to the first
 // character after the opening delimiter. It handles nested delimiters, quoted
 // strings and comments.
-//
-//nolint:unparam // keep open for potential future delimiters
 func extractBlock(src string, start int, open, closeDelim byte) int {
 	depth := 1
 	inStr := false
@@ -484,52 +520,73 @@ func commentEnd(src string, i int) int {
 	return len(src) - 1
 }
 
-// replaceCall finds invocations of name within src and allows custom
-// replacement based on the parsed arguments. The repl function receives the
-// original call substring and the slice of parsed arguments and must return the
-// replacement text (which may be the original call if no change is needed).
-func replaceCall(src, name string, repl func(call string, args []string) string) string {
-	re := regexp.MustCompile(regexp.QuoteMeta(name) + `\(`)
-	matches := re.FindAllStringIndex(src, -1)
-	if len(matches) == 0 {
-		return src
-	}
-
-	var b strings.Builder
-	last := 0
-	for _, m := range matches {
-		if _, err := b.WriteString(src[last:m[0]]); err != nil {
-			return src
-		}
-		start := m[1]
-		end, inner := extractCall(src, start)
-		call := src[m[0]:end]
-		args := splitArgs(inner)
-		replCall := repl(call, args)
-		if replCall != call && strings.HasPrefix(replCall, name+"(") {
-			if end2, inner2 := extractCall(replCall, len(name)+1); end2 <= len(replCall) {
-				args2 := splitArgs(inner2)
-				if repl(replCall, args2) != replCall {
-					replCall = call
-				}
-			}
-		}
-		if _, err := b.WriteString(replCall); err != nil {
-			return src
-		}
-		last = end
-	}
-	if _, err := b.WriteString(src[last:]); err != nil {
-		return src
-	}
-	return b.String()
+// identHasTypePattern reports whether the identifier is declared with a type that the
+// regular expression typ matches.
+func identHasTypePattern(src, ident, typ string) bool {
+	re := regexp.MustCompile(fmt.Sprintf(`\b%[1]s\s*\*?%[2]s\b`, regexp.QuoteMeta(ident), typ))
+	return re.MatchString(src)
 }
 
-// identHasType reports whether the identifier appears with the given type in the
-// source. The type comparison ignores whether the identifier is a pointer.
-func identHasType(src, ident, typ string) bool {
-	re := regexp.MustCompile(fmt.Sprintf(`\b%[1]s\s*\*?%[2]s\b`, regexp.QuoteMeta(ident), regexp.QuoteMeta(typ)))
-	return re.MatchString(src)
+// middlewareImportName returns the name content gives the middleware of Fiber named mw, at
+// any major version, or "" when it does not import it, or only for its side effects. A
+// migration that finds the config of a middleware by its text changes only such a file, and
+// the configs under that name: the app may have a package of the same name.
+func middlewareImportName(content, mw string) string {
+	re := regexp.MustCompile(`(?m)^\s*(?:import\s+)?(?:([\w.]+)\s+)?"github\.com/gofiber/fiber/v\d+/middleware/` + regexp.QuoteMeta(mw) + `"`)
+	m := re.FindStringSubmatch(content)
+	switch {
+	case m == nil, m[1] == "_", m[1] == ".":
+		return ""
+	case m[1] != "":
+		return m[1]
+	}
+	return mw
+}
+
+// reFiberImport matches the import of the package of Fiber itself, at any major version.
+var reFiberImport = regexp.MustCompile(`"github\.com/gofiber/fiber/v\d+"`)
+
+// importsFiber reports whether src imports the package of Fiber itself: a migration that
+// finds a call by the name of its method, which another type may have too, changes only
+// such a file.
+func importsFiber(src string) bool {
+	return reFiberImport.MatchString(src)
+}
+
+// fiberPackages returns the directories under cwd that hold a Go file that imports Fiber
+// itself: a file of such a package may use an app of Fiber that another file of it made,
+// without importing Fiber. The files that the filters of the migration leave out count too.
+func fiberPackages(cwd string) (map[string]bool, error) {
+	dirs := map[string]bool{}
+	if err := internal.ReadGoFiles(cwd, func(rel, content string) {
+		if importsFiber(content) {
+			dirs[filepath.Dir(rel)] = true
+		}
+	}); err != nil {
+		return nil, fmt.Errorf("find the packages that import fiber: %w", err)
+	}
+	return dirs, nil
+}
+
+// reFiberImportName matches an import of Fiber under a name of its own.
+var reFiberImportName = regexp.MustCompile(`(?m)^\s*(?:import\s+)?([A-Za-z_]\w*)\s+"github\.com/gofiber/fiber/v\d+"`)
+
+// fiberQualifier returns a regular expression of the names src gives Fiber: fiber, and the
+// name of an import of Fiber under another one.
+func fiberQualifier(src string) string {
+	names := []string{defaultFiberName}
+	for _, m := range reFiberImportName.FindAllStringSubmatch(src, -1) {
+		if m[1] != "_" && !slices.Contains(names, m[1]) {
+			names = append(names, m[1])
+		}
+	}
+	return "(?:" + strings.Join(names, "|") + ")"
+}
+
+// identHasFiberType reports whether the identifier is declared with the type typ of Fiber,
+// under any name src gives Fiber.
+func identHasFiberType(src, ident, typ string) bool {
+	return identHasTypePattern(src, ident, fiberQualifier(src)+`\.`+regexp.QuoteMeta(typ))
 }
 
 // identAssignedFrom reports whether the identifier is assigned from a function
@@ -541,15 +598,15 @@ func identAssignedFrom(src, ident, fnPattern string) bool {
 
 // isFiberApp reports whether ident references a Fiber application instance.
 func isFiberApp(src, ident string) bool {
-	if identHasType(src, ident, "fiber.App") {
+	if identHasFiberType(src, ident, "App") {
 		return true
 	}
-	return identAssignedFrom(src, ident, "fiber\\.New\\(")
+	return identAssignedFrom(src, ident, fiberQualifier(src)+`\.New\(`)
 }
 
 // isFiberGroup reports whether ident references a Fiber route group.
 func isFiberGroup(src, ident string) bool {
-	if identHasType(src, ident, "fiber.Group") {
+	if identHasFiberType(src, ident, "Group") {
 		return true
 	}
 	return identAssignedFrom(src, ident, "\\w+\\.Group\\(")
@@ -558,7 +615,7 @@ func isFiberGroup(src, ident string) bool {
 // isFiberRouter reports whether ident implements a Fiber routing interface or
 // is a concrete router such as an App or Group.
 func isFiberRouter(src, ident string) bool {
-	if identHasType(src, ident, "fiber.Router") || identHasType(src, ident, "fiber.Registering") {
+	if identHasFiberType(src, ident, "Router") || identHasFiberType(src, ident, "Registering") {
 		return true
 	}
 	return isFiberApp(src, ident) || isFiberGroup(src, ident)
@@ -566,35 +623,90 @@ func isFiberRouter(src, ident string) bool {
 
 // isFiberCtx reports whether ident references a Fiber request context.
 func isFiberCtx(src, ident string) bool {
-	return identHasType(src, ident, "fiber.Ctx")
+	return identHasFiberType(src, ident, "Ctx")
 }
 
 func addImport(content, path string) string {
-	imp := fmt.Sprintf("%q", path)
-	if strings.Contains(content, imp) {
+	return addImportSpec(content, "", path)
+}
+
+// addImportSpec adds an import of path, under name unless it is "", to the imports of
+// content: in an import block, next to the import that shares the most leading elements of
+// its path, or after the imports of the standard library for one of it, so that the import
+// joins the group it belongs to.
+func addImportSpec(content, name, path string) string {
+	spec := strconv.Quote(path)
+	if name != "" {
+		spec = name + " " + spec
+	}
+	if strings.Contains(content, spec) {
 		return content
 	}
 
 	if idx := strings.Index(content, "import (\n"); idx != -1 {
-		idx += len("import (\n")
-		return content[:idx] + "\t" + imp + "\n" + content[idx:]
+		blockStart := idx + len("import (\n")
+		blockLen := strings.Index(content[blockStart:], "\n)")
+		if blockLen < 0 {
+			return content
+		}
+		block := content[blockStart : blockStart+blockLen]
+		lines := strings.Split(block, "\n")
+		stdlib := !strings.Contains(strings.Split(path, "/")[0], ".")
+		best, bestLen, lastStd := -1, 0, -1
+		for i, l := range lines {
+			m := importLinePath.FindStringSubmatch(l)
+			if m == nil {
+				continue
+			}
+			if !strings.Contains(strings.Split(m[1], "/")[0], ".") {
+				lastStd = i
+			}
+			if n := commonPathElems(m[1], path); n > 0 && n >= bestLen {
+				best, bestLen = i, n
+			}
+		}
+		var out []string
+		switch {
+		case best >= 0:
+			out = slices.Insert(lines, best+1, "\t"+spec)
+		case stdlib && lastStd >= 0:
+			out = slices.Insert(lines, lastStd+1, "\t"+spec)
+		case stdlib:
+			out = slices.Insert(lines, 0, "\t"+spec)
+		default:
+			out = append(lines, "", "\t"+spec) //nolint:gocritic // a new group at the end of the block
+		}
+		return content[:blockStart] + strings.Join(out, "\n") + content[blockStart+blockLen:]
 	}
 
 	re := regexp.MustCompile(`(?m)^import\s+[^\(\n]+`)
 	if loc := re.FindStringIndex(content); loc != nil {
 		existing := strings.TrimSpace(content[loc[0]:loc[1]])
 		existing = strings.TrimPrefix(existing, "import")
-		block := "import (\n\t" + existing + "\n\t" + imp + "\n)"
+		block := "import (\n\t" + strings.TrimSpace(existing) + "\n\t" + spec + "\n)"
 		return content[:loc[0]] + block + content[loc[1]:]
 	}
 
 	rePkg := regexp.MustCompile(`(?m)^package\s+\w+`)
 	if loc := rePkg.FindStringIndex(content); loc != nil {
 		insert := loc[1]
-		return content[:insert] + "\n\nimport " + imp + "\n" + content[insert:]
+		return content[:insert] + "\n\nimport " + spec + "\n" + content[insert:]
 	}
 
 	return content
+}
+
+// importLinePath matches a line of an import block and the path it imports.
+var importLinePath = regexp.MustCompile(`^\s*(?:[\w.]+\s+)?"([^"]+)"`)
+
+// commonPathElems returns the number of leading elements two import paths share.
+func commonPathElems(a, b string) int {
+	as, bs := strings.Split(a, "/"), strings.Split(b, "/")
+	n := 0
+	for n < len(as) && n < len(bs) && as[n] == bs[n] {
+		n++
+	}
+	return n
 }
 
 // GetBaseIdent recursively resolves an expression to its base identifier.

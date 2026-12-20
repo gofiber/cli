@@ -16,11 +16,26 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+// contextMethodsMarker marks a file whose calls of Context are the ones of v3, which return a
+// context.Context: a migration run again with --force must not take them for the Context of v2,
+// which returned the *fasthttp.RequestCtx.
+const contextMethodsMarker = "// fiber:context-methods migrated"
+
+// markContextMethods puts contextMethodsMarker at the end of content, unless it is there.
+func markContextMethods(content string) string {
+	if strings.Contains(content, contextMethodsMarker) {
+		return content
+	}
+	if strings.HasSuffix(content, "\n") {
+		return content + contextMethodsMarker + "\n"
+	}
+	return content + "\n" + contextMethodsMarker + "\n"
+}
+
 func MigrateContextMethods(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
 		orig := content
-		const migrationMarker = "// fiber:context-methods migrated"
-		if strings.Contains(orig, migrationMarker) {
+		if strings.Contains(orig, contextMethodsMarker) {
 			return content
 		}
 
@@ -82,12 +97,8 @@ func MigrateContextMethods(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 			return match
 		})
 
-		if content != orig && !strings.Contains(content, migrationMarker) {
-			if strings.HasSuffix(content, "\n") {
-				content += migrationMarker + "\n"
-			} else {
-				content += "\n" + migrationMarker + "\n"
-			}
+		if content != orig {
+			content = markContextMethods(content)
 		}
 
 		return content

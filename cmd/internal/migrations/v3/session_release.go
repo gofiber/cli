@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -16,6 +17,9 @@ import (
 )
 
 const releaseComment = "// Important: Manual cleanup required"
+
+// sessionReleaseNote takes the place of a defer for a session that outlives the function.
+const sessionReleaseNote = "// TODO: v3 puts a session back in the pool at %s.Release(): call it once the session is no longer used"
 
 // MigrateSessionRelease adds defer sess.Release() after store.Get() calls
 // when using the Store Pattern (legacy pattern).
@@ -32,9 +36,15 @@ const releaseComment = "// Important: Manual cleanup required"
 // including support for custom import aliases. It does not currently track stores
 // that are passed via parameters, returned from functions, or stored in structs.
 func MigrateSessionRelease(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		// Quick check: does file import session package?
-		if !strings.Contains(content, "middleware/session") {
+	stores, err := packageSessionStores(cwd)
+	if err != nil {
+		return err
+	}
+	changed, err := internal.ChangeFileContentWithPath(cwd, func(rel, content string) string {
+		// Quick check: does the file import the session package, or use a store that
+		// another file of its package declares?
+		packageStores := stores[filePackageKey(rel, content)]
+		if !strings.Contains(content, "middleware/session") && len(packageStores) == 0 {
 			return content
 		}
 
@@ -44,7 +54,7 @@ func MigrateSessionRelease(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		}
 
 		// Use type-based approach to find Store.Get() calls
-		result, err := addReleaseCallsWithTypes(content, cwd)
+		result, err := addReleaseCallsWithTypes(content, packageStores)
 		if err != nil {
 			// Fallback: return original content if type checking fails
 			return content
@@ -69,17 +79,20 @@ type releasePoint struct {
 	sessVar string // Session variable name
 	errVar  string // Error variable name
 	line    int    // Line number where Get/GetByID was called
+	// scopeEnd is the line of the closing brace of the block that holds the session
+	scopeEnd int
+	note     bool // the session outlives the defer: leave sessionReleaseNote instead
 }
 
 // addReleaseCallsWithTypes adds defer Release() statements for Store.Get() calls
-func addReleaseCallsWithTypes(content, _ string) (string, error) {
+func addReleaseCallsWithTypes(content string, packageStores map[string]bool) (string, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "temp.go", content, parser.ParseComments)
 	if err != nil {
 		return "", fmt.Errorf("parse file: %w", err)
 	}
 
-	points := findReleasePoints(file, fset, content)
+	points := findReleasePoints(file, fset, content, packageStores)
 	if len(points) == 0 {
 		return content, nil
 	}
@@ -88,10 +101,16 @@ func addReleaseCallsWithTypes(content, _ string) (string, error) {
 }
 
 // findReleasePoints analyzes the AST to find Store.Get() calls
-func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releasePoint {
+func findReleasePoints(file *ast.File, fset *token.FileSet, src string, packageStores map[string]bool) []releasePoint {
 	var points []releasePoint
 
+	var stack []ast.Node
 	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
 		assign, ok := n.(*ast.AssignStmt)
 		if !ok {
 			return true
@@ -112,7 +131,7 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 		}
 
 		methodName := sel.Sel.Name
-		if methodName != "Get" && methodName != "GetByID" {
+		if methodName != funcGet && methodName != "GetByID" {
 			return true
 		}
 
@@ -121,7 +140,8 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 			return true
 		}
 
-		if !isSessionStoreInFunction(src, ident.Name, fset, assign) {
+		if !isSessionStoreInFunction(src, ident.Name, fset, assign) && !isPackageSessionStore(file, ident) &&
+			!isPackageStore(ident, packageStores) {
 			return true
 		}
 
@@ -138,18 +158,103 @@ func findReleasePoints(file *ast.File, fset *token.FileSet, src string) []releas
 		}
 
 		pos := fset.Position(assign.Pos())
-
-		points = append(points, releasePoint{
+		p := releasePoint{
 			line:    pos.Line - 1,
 			sessVar: sessIdent.Name,
 			errVar:  errVarName,
 			indent:  "",
-		})
+		}
+		// A defer in the init of an if would only run in one of its branches.
+		if ifStmt, ok := stack[len(stack)-2].(*ast.IfStmt); ok && ifStmt.Init == assign {
+			p.note = true
+		}
+		scope := file.End()
+		for _, anc := range slices.Backward(stack[:len(stack)-1]) {
+			var body *ast.BlockStmt
+			switch anc := anc.(type) {
+			case *ast.BlockStmt:
+				if scope == file.End() {
+					scope = anc.Rbrace
+				}
+				continue
+			case *ast.FuncDecl:
+				body = anc.Body
+			case *ast.FuncLit:
+				body = anc.Body
+			default:
+				continue
+			}
+			p.note = p.note || sessionEscapes(body, sessIdent)
+			break
+		}
+		p.scopeEnd = fset.Position(scope).Line - 1
+		points = append(points, p)
 
 		return true
 	})
 
 	return points
+}
+
+// sessionEscapes reports whether body may hand the session on beyond its own run: returns,
+// assigns or sends it, or something made of it, or starts a goroutine that uses it.
+func sessionEscapes(body *ast.BlockStmt, sess *ast.Ident) bool {
+	escapes := false
+	var stack []ast.Node
+	ast.Inspect(body, func(n ast.Node) bool {
+		if escapes {
+			return false
+		}
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+		id, ok := n.(*ast.Ident)
+		if !ok || id == sess || id.Name != sess.Name || id.Obj != sess.Obj {
+			return true
+		}
+		sel, ok := stack[len(stack)-2].(*ast.SelectorExpr)
+		used := !ok || sel.X != id // the session itself, not one of its methods or fields
+		for i := len(stack) - 2; i >= 0 && !escapes; i-- {
+			switch anc := stack[i].(type) {
+			case *ast.FuncLit:
+				used = true
+			case *ast.GoStmt:
+				// the arguments are read before the goroutine starts, its function in it
+				escapes = used || (id.Pos() >= anc.Call.Fun.Pos() && id.End() <= anc.Call.Fun.End())
+			case *ast.ReturnStmt, *ast.SendStmt:
+				escapes = used
+			case *ast.AssignStmt:
+				escapes = used && keeps(anc.Lhs, anc.Rhs, stack[i+1])
+			case *ast.ValueSpec:
+				names := make([]ast.Expr, len(anc.Names))
+				for j, n := range anc.Names {
+					names[j] = n
+				}
+				escapes = used && keeps(names, anc.Values, stack[i+1])
+			}
+		}
+		return true
+	})
+	return escapes
+}
+
+// keeps reports whether a destination other than _ receives value, one of values.
+func keeps(dst, values []ast.Expr, value ast.Node) bool {
+	at := slices.IndexFunc(values, func(e ast.Expr) bool { return e == value })
+	if at < 0 {
+		return false
+	}
+	isBlank := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == "_"
+	}
+	if len(values) == len(dst) {
+		return !isBlank(dst[at])
+	}
+	// One call gives every destination a result.
+	return slices.ContainsFunc(dst, func(e ast.Expr) bool { return !isBlank(e) })
 }
 
 // isSessionStoreInFunction checks if the given variable name appears to be a session store
@@ -256,7 +361,12 @@ func insertDeferStatements(content string, points []releasePoint) string {
 			continue
 		}
 
-		if hasExistingRelease(lines, p.line, p.sessVar) {
+		if hasExistingRelease(lines, p.line, p.scopeEnd, p.sessVar) {
+			continue
+		}
+		if p.note {
+			note := p.indent + fmt.Sprintf(sessionReleaseNote, p.sessVar)
+			lines = append(lines[:p.line], append([]string{note}, lines[p.line:]...)...)
 			continue
 		}
 
@@ -287,12 +397,13 @@ func insertDeferStatements(content string, points []releasePoint) string {
 	return strings.Join(lines, "\n")
 }
 
-// hasExistingRelease checks if defer sess.Release() already exists for this session variable
-func hasExistingRelease(lines []string, startLine int, sessVar string) bool {
+// hasExistingRelease checks if defer sess.Release() already exists for this session variable,
+// from right above the call to the end of the block that holds it
+func hasExistingRelease(lines []string, startLine, scopeEnd int, sessVar string) bool {
 	releaseCall := sessVar + ".Release()"
 
 	searchStart := max(startLine-2, 0)
-	searchEnd := min(startLine+5, len(lines))
+	searchEnd := min(scopeEnd+1, len(lines))
 
 	for i := searchStart; i < searchEnd; i++ {
 		if strings.Contains(lines[i], releaseCall) {
@@ -425,4 +536,23 @@ func findErrorBlockEndFallback(lines []string, startIdx int) int {
 		}
 	}
 	return -1
+}
+
+// isPackageSessionStore reports whether ident is a store that the file declares, at the
+// level of its package or elsewhere, as made by the NewStore of the session middleware.
+func isPackageSessionStore(file *ast.File, ident *ast.Ident) bool {
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || !sessionPath.MatchString(path) {
+			continue
+		}
+		name := mwSession
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		if isSessionStore(ident, name) {
+			return true
+		}
+	}
+	return false
 }

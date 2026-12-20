@@ -25,7 +25,6 @@ const (
 	fiberSwaggerOld     = "github.com/gofiber/swagger"
 	fiberSwaggerNew     = "github.com/gofiber/contrib/v3/swaggo"
 	goModVersionPattern = `v[a-zA-Z0-9.+-]+`
-	vendorDirName       = "vendor"
 	goModFileName       = "go.mod"
 )
 
@@ -63,7 +62,7 @@ func migrateSwaggerModules(cwd string) (bool, error) {
 			return walkErr
 		}
 		if d.IsDir() {
-			if d.Name() == vendorDirName {
+			if internal.SkipDir(cwd, path, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

@@ -360,3 +360,72 @@ func setup(app *fiber.App) {
 	assert.Contains(t, content, `app.Use(px.Balancer(px.Config{Servers: []string{"http://localhost:3001"}}))`)
 	assert.NotContains(t, content, "px.New")
 }
+
+// SetParserDecoder and its config moved to the binder package, whose ParserType spells its
+// field CustomType; v3 ignores SetAliasTag. Range takes an int64.
+func Test_MigrateRenamedIdentifiers_ParserDecoderAndRange(t *testing.T) {
+	t.Parallel()
+
+	content, out := migrateRenamed(t, `package main
+
+import (
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func Decoder() {
+	fiber.SetParserDecoder(fiber.ParserConfig{
+		IgnoreUnknownKeys: true,
+		SetAliasTag:       "param",
+		ParserType: []fiber.ParserType{{
+			Customtype: time.Time{},
+			Converter:  nil,
+		}},
+	})
+}
+
+var single = fiber.ParserType{Customtype: time.Time{}}
+
+func handler(c fiber.Ctx) error {
+	size := 1000
+	_, _ = c.Range(size)
+	_, _ = c.Range(1000)
+	_, _ = c.Range(int64(size))
+	return nil
+}
+`)
+
+	assert.Equal(t, `package main
+
+import (
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
+)
+
+func Decoder() {
+	binder.SetParserDecoder(binder.ParserConfig{
+		IgnoreUnknownKeys: true,
+		// TODO: v3 ignores SetAliasTag: each binder decodes with the tag of its own source
+		SetAliasTag: "param",
+		ParserType: []binder.ParserType{{
+			CustomType: time.Time{},
+			Converter:  nil,
+		}},
+	})
+}
+
+var single = binder.ParserType{CustomType: time.Time{}}
+
+func handler(c fiber.Ctx) error {
+	size := 1000
+	_, _ = c.Range(int64(size))
+	_, _ = c.Range(1000)
+	_, _ = c.Range(int64(size))
+	return nil
+}
+`, content)
+	assert.Contains(t, out, "Migrating identifiers that v3 renamed")
+}

@@ -2,8 +2,7 @@ package v3
 
 import (
 	"fmt"
-	"regexp"
-	"strconv"
+	"go/ast"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
@@ -12,63 +11,15 @@ import (
 	"github.com/gofiber/cli/cmd/internal"
 )
 
+var keyauthPath = middlewarePath("keyauth")
+
+// MigrateKeyAuthConfig turns the KeyLookup and the AuthScheme of a config of the keyauth
+// middleware into the Extractor of v3, which reads the same key from the request: v2 cut the
+// AuthScheme from a header, and took Bearer for the scheme only when the config set neither
+// a scheme nor a KeyLookup, so a KeyLookup without a scheme read the whole header. A lookup
+// the migration cannot tell gets a note.
 func MigrateKeyAuthConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
-	reConfig := regexp.MustCompile(`keyauth\.Config{(?:[^{}]|{[^{}]*})*}`)
-	reAuthScheme := regexp.MustCompile(`(?m)\s*AuthScheme:\s*([^,\n]+)`)
-
-	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
-		updated := reConfig.ReplaceAllStringFunc(content, func(cfg string) string {
-			cfg = replaceKeyLookup(cfg, func(indent, val, comma, comment, newline string) string {
-				scheme := "Bearer"
-				if am := reAuthScheme.FindStringSubmatch(cfg); len(am) > 1 {
-					scheme = strings.TrimSpace(am[1])
-					if uq, err := strconv.Unquote(scheme); err == nil {
-						scheme = uq
-					}
-				}
-
-				parts := strings.Split(val, ",")
-				var extractors []string
-				for _, p := range parts {
-					p = strings.TrimSpace(p)
-					switch {
-					case strings.HasPrefix(p, "header:"):
-						header := strings.TrimPrefix(p, "header:")
-						if strings.EqualFold(header, "Authorization") {
-							extractors = append(extractors, fmt.Sprintf("extractors.FromAuthHeader(%q)", scheme))
-						} else {
-							extractors = append(extractors, fmt.Sprintf("extractors.FromHeader(%q)", header))
-						}
-					case strings.HasPrefix(p, "query:"):
-						extractors = append(extractors, fmt.Sprintf("extractors.FromQuery(%q)", strings.TrimPrefix(p, "query:")))
-					case strings.HasPrefix(p, "param:"):
-						extractors = append(extractors, fmt.Sprintf("extractors.FromParam(%q)", strings.TrimPrefix(p, "param:")))
-					case strings.HasPrefix(p, "form:"):
-						extractors = append(extractors, fmt.Sprintf("extractors.FromForm(%q)", strings.TrimPrefix(p, "form:")))
-					case strings.HasPrefix(p, "cookie:"):
-						extractors = append(extractors, fmt.Sprintf("extractors.FromCookie(%q)", strings.TrimPrefix(p, "cookie:")))
-					default:
-						return FormatFieldWithComment(indent, "// TODO: migrate KeyLookup", val, "", comment, newline)
-					}
-				}
-
-				extractor := BuildExtractorChain(extractors)
-				if extractor == "" {
-					return FormatFieldWithComment(indent, "// TODO: migrate KeyLookup", val, "", comment, newline)
-				}
-
-				return FormatFieldWithComment(indent, "Extractor", extractor, comma, comment, newline)
-			})
-
-			cfg = removeConfigField(cfg, "AuthScheme")
-			return cfg
-		})
-
-		if updated != content {
-			updated = addImport(updated, "github.com/gofiber/fiber/v3/extractors")
-		}
-		return updated
-	})
+	changed, err := internal.ChangeFileContent(cwd, migrateKeyAuthContent)
 	if err != nil {
 		return fmt.Errorf("failed to migrate keyauth configs: %w", err)
 	}
@@ -78,4 +29,40 @@ func MigrateKeyAuthConfig(cmd *cobra.Command, cwd string, _, _ *semver.Version) 
 
 	cmd.Println("Migrating keyauth middleware configs")
 	return nil
+}
+
+func migrateKeyAuthContent(content string) string {
+	if !strings.Contains(content, "keyauth") {
+		return content
+	}
+	src, ok := parseForEdits(content)
+	if !ok {
+		return content
+	}
+	name := src.importName(keyauthPath)
+	if name == "" {
+		return content
+	}
+
+	needExtractors, needCmp := false, false
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || !isPkgSelector(lit.Type, name, typeConfig) {
+			return true
+		}
+		if wrote, usesCmp := migrateLookupFields(src, lit, "KeyLookup", "AuthScheme"); wrote {
+			needExtractors = true
+			needCmp = needCmp || usesCmp
+		}
+		return true
+	})
+
+	out := src.apply()
+	if needExtractors {
+		out = addImport(out, extractorsPath)
+	}
+	if needCmp {
+		out = addImport(out, "cmp")
+	}
+	return out
 }
