@@ -30,6 +30,10 @@ fiber migrate --to 3.0.0
 other files to learn what the project holds, such as the packages that import Fiber or the
 middlewares that the app registers.
 
+A nested module moves to the new version only when the filters let at least one of its Go
+files change. Directories named `vendor` or `testdata`, and those whose name starts with a
+dot, are left out, as the go command leaves them out.
+
 ## Files that are left as they were
 
 When a rewrite would leave a Go file that does not parse, `fiber migrate` keeps the
