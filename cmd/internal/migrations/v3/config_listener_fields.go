@@ -300,7 +300,8 @@ func (f *listenerFile) keepRead(lit *ast.CompositeLit, name string) {
 	}
 }
 
-// identsOf returns the names that e reads, each once: not those of the fields it selects.
+// identsOf returns the names that e reads, each once: not those of the fields it selects, nor
+// those it declares itself.
 func identsOf(e ast.Expr) []string {
 	var names []string
 	var visit func(n ast.Node) bool
@@ -317,7 +318,7 @@ func identsOf(e ast.Expr) []string {
 		return true
 	}
 	ast.Inspect(e, visit)
-	return names
+	return slices.DeleteFunc(names, func(n string) bool { return declares(e, n) })
 }
 
 // declares reports whether fn declares a variable name, other than as a parameter.

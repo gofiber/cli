@@ -972,3 +972,30 @@ func main() {
 		assert.NotContains(t, content, "TODO", file)
 	}
 }
+
+// A variable that the dropped value declares itself is not read in front of it.
+func Test_MigrateConfigListenerFields_DroppedValueDeclares(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "helper_test.go")
+	require.NoError(t, os.WriteFile(file, []byte(`package main
+
+import (
+	"os"
+
+	"github.com/gofiber/fiber/v3"
+)
+
+func newTestApp() *fiber.App {
+	return fiber.New(fiber.Config{Prefork: func() bool { v := os.Getenv("PREFORK"); return v == "1" }()})
+}
+`), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, v3.MigrateConfigListenerFields(newCmd(&buf), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\treturn fiber.New(fiber.Config{})\n")
+	assert.NotContains(t, content, "_ = v")
+}
