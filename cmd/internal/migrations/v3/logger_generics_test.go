@@ -618,3 +618,71 @@ var _ log.ControlLogger = service{}
 	assert.Contains(t, content, "\t"+note+"\n\tlog.ControlLogger\n")
 	assert.Contains(t, content, "var _ interface {\n")
 }
+
+// Only selectors on the Fiber log import are rewritten: package names that end
+// with the same suffix, such as catalog, stay untouched.
+func Test_MigrateLoggerGenerics_OtherPackagePrefix(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"example.com/app/catalog"
+
+	"github.com/gofiber/fiber/v2/log"
+)
+
+var (
+	_ catalog.AllLogger
+	_ catalog.ConfigurableLogger
+	_ log.AllLogger
+	_ log.ConfigurableLogger
+)
+
+func main() {
+	_ = catalog.DefaultLogger()
+	catalog.SetLogger(nil)
+	_ = catalog.LoggerToWriter(nil, 0)
+
+	logger := log.DefaultLogger()
+	log.SetLogger(logger)
+	_ = log.LoggerToWriter(logger, log.LevelInfo)
+}
+`)
+
+	require.NoError(t, v3.MigrateLoggerGenerics(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t_ catalog.AllLogger\n")
+	assert.Contains(t, content, "\t_ catalog.ConfigurableLogger\n")
+	assert.Contains(t, content, "\t_ = catalog.DefaultLogger()\n")
+	assert.Contains(t, content, "\tcatalog.SetLogger(nil)\n")
+	assert.Contains(t, content, "\t_ = catalog.LoggerToWriter(nil, 0)\n")
+	assert.Contains(t, content, "\t_ log.AllLogger[any]\n")
+	assert.Contains(t, content, "\t_ log.ConfigurableLogger[any]\n")
+	assert.Contains(t, content, "\tlogger := log.DefaultLogger[any]()\n")
+	assert.Contains(t, content, "\tlog.SetLogger[any](logger)\n")
+	assert.Contains(t, content, "\t_ = log.LoggerToWriter[any](logger, log.LevelInfo)\n")
+}
+
+func Test_MigrateLoggerGenerics_UnicodeAlias(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import 日志 "github.com/gofiber/fiber/v2/log"
+
+var (
+	_ 日志.AllLogger
+	_ 日志.ControlLogger
+)
+`)
+
+	require.NoError(t, v3.MigrateLoggerGenerics(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t_ 日志.AllLogger[any]\n")
+	assert.NotContains(t, content, "日志.ControlLogger")
+}
