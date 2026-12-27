@@ -665,3 +665,24 @@ func main() {
 	assert.Contains(t, content, "\tlog.SetLogger[any](logger)\n")
 	assert.Contains(t, content, "\t_ = log.LoggerToWriter[any](logger, log.LevelInfo)\n")
 }
+
+func Test_MigrateLoggerGenerics_UnicodeAlias(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import 日志 "github.com/gofiber/fiber/v2/log"
+
+var (
+	_ 日志.AllLogger
+	_ 日志.ControlLogger
+)
+`)
+
+	require.NoError(t, v3.MigrateLoggerGenerics(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\t_ 日志.AllLogger[any]\n")
+	assert.NotContains(t, content, "日志.ControlLogger")
+}

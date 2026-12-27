@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
@@ -74,7 +75,12 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 			} else if idx := strings.LastIndex(path, "/"); idx != -1 {
 				alias = path[idx+1:]
 			}
-			aliases = append(aliases, regexp.QuoteMeta(alias))
+			pattern := regexp.QuoteMeta(alias)
+			// The name starts a word, so that catalog.AllLogger stays. \b knows only ASCII words.
+			if alias[0] < utf8.RuneSelf {
+				pattern = `\b` + pattern
+			}
+			aliases = append(aliases, pattern)
 			names[alias] = true
 		}
 
@@ -83,15 +89,14 @@ func MigrateLoggerGenerics(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 		}
 
 		aliasPattern := strings.Join(aliases, "|")
-		reAllLogger := regexp.MustCompile(fmt.Sprintf("\\b(%s)\\.AllLogger([^\\w\\[]|$)", aliasPattern))
-		reConfigurableLogger := regexp.MustCompile(fmt.Sprintf("\\b(%s)\\.ConfigurableLogger([^\\w\\[]|$)", aliasPattern))
+		reAllLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.AllLogger([^\\w\\[]|$)", aliasPattern))
+		reConfigurableLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.ConfigurableLogger([^\\w\\[]|$)", aliasPattern))
 		// v3 has no ControlLogger, and its ConfigurableLogger also asks for a method Logger:
-		// a ControlLogger is the interface of its two methods. The name of the import starts
-		// a word, so that the ControlLogger of a package such as catalog stays.
-		reControlLogger := regexp.MustCompile(fmt.Sprintf("\\b(%s)\\.ControlLogger([^\\w\\[]|$)", aliasPattern))
-		reDefaultLogger := regexp.MustCompile(fmt.Sprintf("\\b(%s)\\.DefaultLogger\\(\\)", aliasPattern))
-		reSetLogger := regexp.MustCompile(fmt.Sprintf("\\b(%s)\\.SetLogger\\(", aliasPattern))
-		reLoggerToWriter := regexp.MustCompile(fmt.Sprintf("\\b(%s)\\.LoggerToWriter\\(", aliasPattern))
+		// a ControlLogger is the interface of its two methods.
+		reControlLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.ControlLogger([^\\w\\[]|$)", aliasPattern))
+		reDefaultLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.DefaultLogger\\(\\)", aliasPattern))
+		reSetLogger := regexp.MustCompile(fmt.Sprintf("(%s)\\.SetLogger\\(", aliasPattern))
+		reLoggerToWriter := regexp.MustCompile(fmt.Sprintf("(%s)\\.LoggerToWriter\\(", aliasPattern))
 
 		loggerType := "any"
 		if m := reLoggerType.FindStringSubmatch(content); len(m) == 2 {
