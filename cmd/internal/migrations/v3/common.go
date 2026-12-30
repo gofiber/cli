@@ -668,10 +668,12 @@ func addImport(content, path string) string {
 // joins the group it belongs to.
 func addImportSpec(content, name, path string) string {
 	spec := strconv.Quote(path)
+	raw := "`" + path + "`"
 	if name != "" {
 		spec = name + " " + spec
+		raw = name + " " + raw
 	}
-	if strings.Contains(content, spec) {
+	if strings.Contains(content, spec) || strings.Contains(content, raw) {
 		return content
 	}
 

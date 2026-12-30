@@ -90,3 +90,13 @@ func TestMiddlewareImportName(t *testing.T) {
 		})
 	}
 }
+
+func TestAddImportSpec_RawStringExisting(t *testing.T) {
+	t.Parallel()
+
+	unnamed := "package main\nimport (\n\t`github.com/gofiber/fiber/v3/extractors`\n)\n"
+	assert.Equal(t, unnamed, addImportSpec(unnamed, "", "github.com/gofiber/fiber/v3/extractors"))
+
+	aliased := "package main\nimport (\n\text `github.com/gofiber/fiber/v3/extractors`\n)\n"
+	assert.Equal(t, aliased, addImportSpec(aliased, "ext", "github.com/gofiber/fiber/v3/extractors"))
+}
