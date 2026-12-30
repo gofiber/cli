@@ -177,3 +177,71 @@ func handler(req f.Ctx) error {
 	assert.NotContains(t, content, "fiber.")
 	assert.Equal(t, 1, strings.Count(content, "github.com/gofiber/fiber/v3"), "a second import of Fiber")
 }
+
+// A variable that holds the Ctx under another name has the helpers of the Ctx too. A variable of
+// the same name that holds something else, in another function, keeps its methods.
+func Test_MigrateGenericHelpers_CtxAlias(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v2"
+
+type query struct{}
+
+func (query) QueryInt(string, ...int) int { return 0 }
+
+func (query) ParamsInt(string) (int, error) { return 0, nil }
+
+func handler(c *fiber.Ctx) error {
+	ctx := c
+	var again = ctx
+	page := ctx.QueryInt("page", 1)
+	score := again.QueryFloat("score")
+	ok := ctx.QueryBool("ok")
+	size := ctx.ParamsInt("size", 7)
+	id, err := ctx.ParamsInt("id")
+	func() { _ = ctx.QueryInt("inner") }()
+	_, _, _, _, _ = page, score, ok, size, id
+	return err
+}
+
+func other(q query) error {
+	ctx := q
+	_ = ctx.QueryInt("page")
+	_, err := ctx.ParamsInt("id")
+	return err
+}
+
+func shadowed(c *fiber.Ctx) error {
+	ctx := c
+	{
+		ctx := query{}
+		_ = ctx.QueryInt("page")
+	}
+	return ctx.Next()
+}
+`)
+
+	require.NoError(t, v3.MigrateGenericHelpers(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `	page := fiber.Query[int](ctx, "page", 1)
+	score := fiber.Query[float64](again, "score")
+	ok := fiber.Query[bool](ctx, "ok")
+	size := fiber.Params[int](ctx, "size", 7)
+	id, err := strconv.Atoi(ctx.Params("id"))
+	func() { _ = fiber.Query[int](ctx, "inner") }()
+`)
+	assert.Contains(t, content, `	ctx := q
+	_ = ctx.QueryInt("page")
+	_, err := ctx.ParamsInt("id")
+`)
+	assert.Contains(t, content, `		ctx := query{}
+		_ = ctx.QueryInt("page")
+`)
+
+	require.NoError(t, v3.MigrateGenericHelpers(newCmd(&bytes.Buffer{}), dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
