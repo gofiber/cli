@@ -3,6 +3,7 @@ package v3_test
 import (
 	"bytes"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -21,6 +22,32 @@ func Test_MigrateSessionConfig(t *testing.T) {
 	file := writeTempFile(t, dir, `package main
 import (
     "github.com/gofiber/fiber/v2/middleware/session"
+    "time"
+)
+var _ = session.New(session.Config{
+    Expiration: 5 * time.Minute,
+})`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateSessionConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "IdleTimeout:")
+	assert.NotContains(t, content, "Expiration:")
+	assert.Contains(t, buf.String(), "Migrating session middleware configs")
+}
+
+func Test_MigrateSessionConfig_BacktickImport(t *testing.T) {
+	t.Parallel()
+
+	dir, err := os.MkdirTemp("", "msession_backtick")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
+
+	file := writeTempFile(t, dir, `package main
+import (
+    `+"`github.com/gofiber/fiber/v2/middleware/session`"+`
     "time"
 )
 var _ = session.New(session.Config{
@@ -212,4 +239,30 @@ var _ = keyauth.New(keyauth.Config{
 	assert.Contains(t, content, `KeyLookup: "header:Authorization"`)
 	assert.NotContains(t, content, "Extractor")
 	assert.NotContains(t, buf.String(), "Migrating session KeyLookup config")
+}
+
+func Test_MigrateSessionExtractor_RawStringExistingExtractors(t *testing.T) {
+	t.Parallel()
+
+	dir, err := os.MkdirTemp("", "msessionkl_raw_extractors")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
+
+	file := writeTempFile(t, dir, `package main
+import (
+	`+"`github.com/gofiber/fiber/v2/middleware/session`"+`
+	`+"`github.com/gofiber/fiber/v3/extractors`"+`
+)
+var _ = session.New(session.Config{
+	KeyLookup: "cookie:__Host-session",
+})`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateSessionExtractor(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.NotContains(t, content, "KeyLookup")
+	assert.Contains(t, content, `Extractor: extractors.FromCookie("__Host-session")`)
+	assert.Equal(t, 1, strings.Count(content, "github.com/gofiber/fiber/v3/extractors"))
 }

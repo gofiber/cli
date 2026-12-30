@@ -3,6 +3,7 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/scanner"
 	"go/token"
 	"path/filepath"
@@ -532,15 +533,11 @@ func identHasTypePattern(src, ident, typ string) bool {
 // migration that finds the config of a middleware by its text changes only such a file, and
 // the configs under that name: the app may have a package of the same name.
 func middlewareImportName(content, mw string) string {
-	re := regexp.MustCompile(`(?m)^\s*(?:import\s+)?(?:([\w.]+)\s+)?"github\.com/gofiber/fiber/v\d+/middleware/` + regexp.QuoteMeta(mw) + `"`)
-	m := re.FindStringSubmatch(content)
-	switch {
-	case m == nil, m[1] == "_", m[1] == ".":
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.ImportsOnly)
+	if err != nil {
 		return ""
-	case m[1] != "":
-		return m[1]
 	}
-	return mw
+	return (&sourceEdits{file: file}).importName(middlewarePath(mw))
 }
 
 // reFiberImport matches the import of the package of Fiber itself, at any major version.
@@ -639,7 +636,7 @@ func addImportSpec(content, name, path string) string {
 	if name != "" {
 		spec = name + " " + spec
 	}
-	if strings.Contains(content, spec) {
+	if importsAs(content, name, path) {
 		return content
 	}
 
@@ -694,6 +691,28 @@ func addImportSpec(content, name, path string) string {
 	}
 
 	return content
+}
+
+// importsAs reports whether content imports path under name, or under its own name when name
+// is "": an import under another name does not serve code that uses the package name.
+func importsAs(content, name, path string) bool {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.ImportsOnly)
+	if err != nil {
+		return false
+	}
+	if name == "" {
+		name = packageNameOf(path)
+	}
+	return slices.ContainsFunc(file.Imports, func(spec *ast.ImportSpec) bool {
+		got, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || got != path {
+			return false
+		}
+		if spec.Name == nil {
+			return packageNameOf(path) == name
+		}
+		return spec.Name.Name == name
+	})
 }
 
 // importLinePath matches a line of an import block and the path it imports.
