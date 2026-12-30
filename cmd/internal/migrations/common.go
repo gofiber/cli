@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/modfile"
 
 	"github.com/gofiber/cli/cmd/internal"
 )
@@ -19,6 +21,7 @@ var (
 	// pkgRegex matches the requirement of Fiber, with a comment such as
 	// "// indirect" behind it and in a go.mod written with CRLF line endings.
 	pkgRegex         = regexp.MustCompile(`(?m)^(\s*(?:require\s+)?)(github\.com/gofiber/fiber/)(v\d+)(\s+)(v[\w.+-]+)([ \t]*(?://[^\r\n]*)?)(\r?)$`)
+	fiberModuleRegex = regexp.MustCompile(`^github\.com/gofiber/fiber/v\d+$`)
 	fiberImportRegex = regexp.MustCompile(`(^|")github\.com/gofiber/fiber/v\d+`)
 	// goimports does not recognize a raw-string import path, so it gets plain quotes first.
 	rawFiberImportRegex = regexp.MustCompile("(?m)^(\\s*(?:import\\s*\\(?\\s*)?(?:[\\w.]+\\s+)?)`(github\\.com/gofiber/fiber/v\\d+[\\w./-]*)`")
@@ -40,6 +43,7 @@ func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) er
 	if err != nil {
 		return err
 	}
+	var unused []string
 	for _, modFile := range modFiles {
 		fileContent, err := os.ReadFile(modFile) // #nosec G304 -- reading module file
 		if err != nil {
@@ -58,6 +62,11 @@ func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) er
 				return fmt.Errorf("write %s: %w", modFile, err)
 			}
 			changed = true
+			rel, err := filepath.Rel(cwd, modFile)
+			if err != nil {
+				rel = modFile
+			}
+			unused = append(unused, unusedReplaces(rel, fileContent, target)...)
 		}
 	}
 
@@ -66,8 +75,34 @@ func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) er
 	}
 
 	cmd.Println("Migrating Go packages")
+	for _, note := range unused {
+		cmd.Println(note)
+	}
 
 	return nil
+}
+
+// unusedReplaces returns a note for each replace directive of goMod, the go.mod at path before
+// its migration, that stops applying once the requirement of Fiber moves to target: a replaced
+// Fiber, such as a local fork, would go out of use without a word. The directive stays as it is,
+// since the replacement holds the old major version, which does not build under the new path.
+func unusedReplaces(path string, goMod []byte, target *semver.Version) []string {
+	mf, err := modfile.Parse(path, goMod, nil)
+	if err != nil {
+		return nil // go mod reports it
+	}
+	fiber := fmt.Sprintf("github.com/gofiber/fiber/v%d", target.Major())
+	var notes []string
+	for _, r := range mf.Replace {
+		if r.Old.Path == fiber || !fiberModuleRegex.MatchString(r.Old.Path) ||
+			!slices.ContainsFunc(mf.Require, func(req *modfile.Require) bool { return req.Mod.Path == r.Old.Path }) {
+			continue
+		}
+		notes = append(notes, fmt.Sprintf("Not migrated: %s replaces %s with %s, which is no longer used now that it requires %s. "+
+			"Replace %[4]s once the replacement is on v%[5]d, or remove the directive",
+			path, r.Old.Path, strings.TrimSpace(r.New.Path+" "+r.New.Version), fiber, target.Major()))
+	}
+	return notes
 }
 
 // replaceRequirements replaces the requirement of Fiber with repl, in a require directive or an
