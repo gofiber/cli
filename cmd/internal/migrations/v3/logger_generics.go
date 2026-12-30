@@ -282,9 +282,9 @@ func loggerAdapter(typ string) string {
 }
 
 // loggerAdapterNote is put above a logger given to the AllLogger of v3 that the step cannot tell:
-// %[1]s is a logger type of the app whose field Logger rules out the method Logger, and %[2]s its
-// adapter.
-const loggerAdapterNote = "// TODO: if this logger is a *%[1]s, wrap it in %[2]s (%[2]s{logger}): its field Logger rules out the method Logger of the AllLogger of v3"
+// %[1]s is a logger type of the app whose field Logger rules out the method Logger, %[2]s its
+// adapter, and %[3]s the field of the adapter that holds the logger.
+const loggerAdapterNote = "// TODO: if this logger is a *%[1]s, wrap it in %[2]s (%[2]s{%[3]s: logger}): its field Logger rules out the method Logger of the AllLogger of v3"
 
 // loggerType is a named type as a file refers to it: qual is the name of its package, "" for the
 // package of the file, and ptr is set for a pointer to it.
@@ -370,7 +370,7 @@ func wrapLoggers(content string, idx *loggerIndex, dir string) string {
 				if qual != "" {
 					name = qual + "." + typ
 				}
-				notes = append(notes, fmt.Sprintf(loggerAdapterNote, name, adapter))
+				notes = append(notes, fmt.Sprintf(loggerAdapterNote, name, adapter, typ))
 			}
 		}
 	}
@@ -457,7 +457,7 @@ func wrapLoggers(content string, idx *loggerIndex, dir string) string {
 		case *ast.CompositeLit:
 			t, ok = typeRef(v.Type)
 			if adapter := adapterOf(t); ok && adapter != "" {
-				return adapter + "{&" + src.text(v) + "}", true
+				return adapter + "{" + t.name + ": &" + src.text(v) + "}", true
 			}
 			return "", true
 		case *ast.UnaryExpr:
@@ -489,11 +489,11 @@ func wrapLoggers(content string, idx *loggerIndex, dir string) string {
 		case !t.ptr:
 			// a value of the logger: its adapter takes a pointer
 			if id, isIdent := e.(*ast.Ident); isIdent {
-				return adapter + "{&" + id.Name + "}", true
+				return adapter + "{" + t.name + ": &" + id.Name + "}", true
 			}
 			return "", false
 		}
-		return adapter + "{" + src.text(e) + "}", true
+		return adapter + "{" + t.name + ": " + src.text(e) + "}", true
 	}
 	parents := src.parents()
 	sink := func(e ast.Expr) {

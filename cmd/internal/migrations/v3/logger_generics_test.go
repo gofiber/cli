@@ -366,8 +366,8 @@ type myLoggerV3 struct{ *myLogger }
 // Logger returns the logger, for the AllLogger of v3.
 func (l myLoggerV3) Logger() any { return l.myLogger }
 `)
-	assert.Contains(t, content, "\tvar l log.AllLogger[any] = myLoggerV3{&myLogger{stdlog.Default()}}\n")
-	assert.Contains(t, content, "\tlog.SetLogger[any](myLoggerV3{&myLogger{stdlog.Default()}})\n")
+	assert.Contains(t, content, "\tvar l log.AllLogger[any] = myLoggerV3{myLogger: &myLogger{stdlog.Default()}}\n")
+	assert.Contains(t, content, "\tlog.SetLogger[any](myLoggerV3{myLogger: &myLogger{stdlog.Default()}})\n")
 	assert.NotContains(t, content, "TODO")
 
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
@@ -456,14 +456,14 @@ func setup() {
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
 
 	content := readFile(t, filepath.Join(dir, "main.go"))
-	assert.Contains(t, content, `	log.SetLogger[any](localV3{l})
-	log.SetLogger[any](localV3{p})
-	log.SetLogger[any](localV3{&v})
-	log.SetLogger[any](logx.MyLoggerV3{&logx.MyLogger{Logger: stdlog.Default()}})
-	log.SetLogger[any](localV3{newLocal()})
-	log.SetLogger[any](logx.MyLoggerV3{logx.New()})
-	// TODO: if this logger is a *local, wrap it in localV3 (localV3{logger}): its field Logger rules out the method Logger of the AllLogger of v3
-	// TODO: if this logger is a *logx.MyLogger, wrap it in logx.MyLoggerV3 (logx.MyLoggerV3{logger}): its field Logger rules out the method Logger of the AllLogger of v3
+	assert.Contains(t, content, `	log.SetLogger[any](localV3{local: l})
+	log.SetLogger[any](localV3{local: p})
+	log.SetLogger[any](localV3{local: &v})
+	log.SetLogger[any](logx.MyLoggerV3{MyLogger: &logx.MyLogger{Logger: stdlog.Default()}})
+	log.SetLogger[any](localV3{local: newLocal()})
+	log.SetLogger[any](logx.MyLoggerV3{MyLogger: logx.New()})
+	// TODO: if this logger is a *local, wrap it in localV3 (localV3{local: logger}): its field Logger rules out the method Logger of the AllLogger of v3
+	// TODO: if this logger is a *logx.MyLogger, wrap it in logx.MyLoggerV3 (logx.MyLoggerV3{MyLogger: logger}): its field Logger rules out the method Logger of the AllLogger of v3
 	log.SetLogger[any](loggers[0])
 `)
 	assert.Contains(t, readFile(t, filepath.Join(dir, "logx", "logx.go")), "type MyLoggerV3 struct{ *MyLogger }\n")
@@ -519,10 +519,10 @@ func setup() config {
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
 
 	content := readFile(t, file)
-	assert.Contains(t, content, "\treturn localV3{&local{stdlog.Default()}}\n")
-	assert.Contains(t, content, "\tuse(localV3{&local{stdlog.Default()}})\n")
-	assert.Contains(t, content, "\tl = localV3{&local{stdlog.Default()}}\n")
-	assert.Contains(t, content, "\treturn config{logger: localV3{&local{stdlog.Default()}}}\n")
+	assert.Contains(t, content, "\treturn localV3{local: &local{stdlog.Default()}}\n")
+	assert.Contains(t, content, "\tuse(localV3{local: &local{stdlog.Default()}})\n")
+	assert.Contains(t, content, "\tl = localV3{local: &local{stdlog.Default()}}\n")
+	assert.Contains(t, content, "\treturn config{logger: localV3{local: &local{stdlog.Default()}}}\n")
 	assert.NotContains(t, content, "TODO")
 
 	require.NoError(t, v3.MigrateLoggerGenerics(cmd, dir, nil, nil))
