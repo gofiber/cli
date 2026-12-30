@@ -725,3 +725,45 @@ func handler(c fiber.Ctx) error {
 	assert.Contains(t, content, "\tif got := requestid.FromContext(c); got != nil {\n")
 	assert.Contains(t, content, "\tagain := any(requestid.FromContext(c))\n")
 }
+
+// Locals gave nil for a missing value, where the functions of v3 that return a string give "":
+// a read compared with nil is compared with "" instead.
+func Test_MigrateMiddlewareLocals_ComparedWithNil(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := writeTempFile(t, dir, `package main
+
+import "github.com/gofiber/fiber/v3"
+
+func handler(c fiber.Ctx) error {
+	if c.Locals("requestid") != nil && nil != c.Locals("username") {
+		return nil
+	}
+	if (c.Locals("requestid")) == nil || c.Locals("csrf") == nil {
+		return nil
+	}
+	if c.Locals("fiber.csrf.handler") != nil || c.Locals("own") != nil {
+		return nil
+	}
+	if c.Locals("requestid") == "abc" {
+		return nil
+	}
+	return c.JSON(c.Locals("password") != nil)
+}
+`)
+	writeMiddlewareSetup(t, dir)
+
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "\tif requestid.FromContext(c) != \"\" && \"\" != basicauth.UsernameFromContext(c) {\n")
+	assert.Contains(t, content, "\tif (requestid.FromContext(c)) == \"\" || csrf.TokenFromContext(c) == \"\" {\n")
+	// The handler is a pointer, and the other keys stay in Locals: nil is right for them.
+	assert.Contains(t, content, "\tif csrf.HandlerFromContext(c) != nil || c.Locals(\"own\") != nil {\n")
+	assert.Contains(t, content, "\tif requestid.FromContext(c) == \"abc\" {\n")
+	assert.Contains(t, content, "\treturn c.JSON(c.Locals(\"password\") != nil)\n")
+
+	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&bytes.Buffer{}), dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}
