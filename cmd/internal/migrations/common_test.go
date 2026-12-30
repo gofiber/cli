@@ -51,6 +51,22 @@ require github.com/gofiber/fiber/v2 v2.0.0`
 	assert.Contains(t, buf.String(), "Migrating Go packages")
 }
 
+func Test_MigrateGoPkgs_RawStringImport(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "main.go")
+	require.NoError(t, os.WriteFile(file, []byte("package main\n\nimport (\n\t`github.com/gofiber/fiber/v2`\n\t`github.com/gofiber/fiber/v2/middleware/session`\n)\n\nvar _, _ = fiber.New(), session.New()\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example\n\ngo 1.22\n\nrequire github.com/gofiber/fiber/v2 v2.0.0\n"), 0o600))
+
+	var buf bytes.Buffer
+	require.NoError(t, migrations.MigrateGoPkgs(newCmd(&buf), dir, nil, semver.MustParse("3.8.0")))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, `"github.com/gofiber/fiber/v3"`)
+	assert.Contains(t, content, `"github.com/gofiber/fiber/v3/middleware/session"`)
+	assert.NotContains(t, content, "fiber/v2")
+	assert.NotContains(t, content, "`")
+}
+
 func Test_MigrateGoPkgs_WithHash(t *testing.T) {
 	dir, err := os.MkdirTemp("", "mgpkgs_hash")
 	require.NoError(t, err)

@@ -20,11 +20,14 @@ var (
 	// "// indirect" behind it and in a go.mod written with CRLF line endings.
 	pkgRegex         = regexp.MustCompile(`(?m)^(\s*(?:require\s+)?)(github\.com/gofiber/fiber/)(v\d+)(\s+)(v[\w.+-]+)([ \t]*(?://[^\r\n]*)?)(\r?)$`)
 	fiberImportRegex = regexp.MustCompile(`(^|")github\.com/gofiber/fiber/v\d+`)
+	// goimports does not recognize a raw-string import path, so it gets plain quotes first.
+	rawFiberImportRegex = regexp.MustCompile("`(github\\.com/gofiber/fiber/v\\d+[\\w./-]*)`")
 )
 
 func MigrateGoPkgs(cmd *cobra.Command, cwd string, _, target *semver.Version) error {
 	changed, err := internal.ChangeFileContent(cwd, func(content string) string {
 		replacement := fmt.Sprintf("${1}github.com/gofiber/fiber/v%d", target.Major())
+		content = rawFiberImportRegex.ReplaceAllString(content, `"$1"`)
 		return fiberImportRegex.ReplaceAllString(content, replacement)
 	})
 	if err != nil {

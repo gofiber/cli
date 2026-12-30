@@ -532,47 +532,12 @@ func identHasTypePattern(src, ident, typ string) bool {
 // any major version, or "" when it does not import it, or only for its side effects. A
 // migration that finds the config of a middleware by its text changes only such a file, and
 // the configs under that name: the app may have a package of the same name.
-func parseMiddlewareImports(content string) *ast.File {
-	f, err := parser.ParseFile(token.NewFileSet(), "", content, parser.ImportsOnly)
-	if err != nil && (f == nil || len(f.Imports) == 0) {
-		if wrapped, wrapErr := parser.ParseFile(token.NewFileSet(), "", "package p\n"+content, parser.ImportsOnly); wrapErr == nil || (wrapped != nil && len(wrapped.Imports) > 0) {
-			return wrapped
-		}
-	}
-	return f
-}
-
-func matchesFiberMiddlewareImport(importPath, mw string) bool {
-	rest, ok := strings.CutPrefix(importPath, "github.com/gofiber/fiber/v")
-	if !ok {
-		return false
-	}
-	digits := 0
-	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
-		digits++
-	}
-	return digits > 0 && rest[digits:] == "/middleware/"+mw
-}
-
 func middlewareImportName(content, mw string) string {
-	f := parseMiddlewareImports(content)
-	if f == nil {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.ImportsOnly)
+	if err != nil {
 		return ""
 	}
-	for _, spec := range f.Imports {
-		importPath, err := strconv.Unquote(spec.Path.Value)
-		if err != nil || !matchesFiberMiddlewareImport(importPath, mw) {
-			continue
-		}
-		if spec.Name != nil {
-			if spec.Name.Name == "_" || spec.Name.Name == "." {
-				continue
-			}
-			return spec.Name.Name
-		}
-		return mw
-	}
-	return ""
+	return (&sourceEdits{file: file}).importName(middlewarePath(mw))
 }
 
 // reFiberImport matches the import of the package of Fiber itself, at any major version.
@@ -668,12 +633,10 @@ func addImport(content, path string) string {
 // joins the group it belongs to.
 func addImportSpec(content, name, path string) string {
 	spec := strconv.Quote(path)
-	raw := "`" + path + "`"
 	if name != "" {
 		spec = name + " " + spec
-		raw = name + " " + raw
 	}
-	if strings.Contains(content, spec) || strings.Contains(content, raw) {
+	if importsAs(content, name, path) {
 		return content
 	}
 
@@ -728,6 +691,28 @@ func addImportSpec(content, name, path string) string {
 	}
 
 	return content
+}
+
+// importsAs reports whether content imports path under name, or under its own name when name
+// is "": an import under another name does not serve code that uses the package name.
+func importsAs(content, name, path string) bool {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.ImportsOnly)
+	if err != nil {
+		return false
+	}
+	if name == "" {
+		name = packageNameOf(path)
+	}
+	return slices.ContainsFunc(file.Imports, func(spec *ast.ImportSpec) bool {
+		got, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || got != path {
+			return false
+		}
+		if spec.Name == nil {
+			return packageNameOf(path) == name
+		}
+		return spec.Name.Name == name
+	})
 }
 
 // importLinePath matches a line of an import block and the path it imports.

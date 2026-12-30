@@ -58,12 +58,6 @@ func TestMiddlewareImportName(t *testing.T) {
 			want:    "",
 		},
 		{
-			name:    "snippet without package decl",
-			content: "import `github.com/gofiber/fiber/v2/middleware/session`\n",
-			mw:      "session",
-			want:    "session",
-		},
-		{
 			name:    "non ascii alias",
 			content: "package main\nimport sés `github.com/gofiber/fiber/v2/middleware/session`\n",
 			mw:      "session",
@@ -99,4 +93,10 @@ func TestAddImportSpec_RawStringExisting(t *testing.T) {
 
 	aliased := "package main\nimport (\n\text `github.com/gofiber/fiber/v3/extractors`\n)\n"
 	assert.Equal(t, aliased, addImportSpec(aliased, "ext", "github.com/gofiber/fiber/v3/extractors"))
+
+	// An import under another name does not serve code that uses the package name.
+	for _, quoted := range []string{"`github.com/gofiber/fiber/v3/extractors`", `"github.com/gofiber/fiber/v3/extractors"`} {
+		content := "package main\nimport (\n\text " + quoted + "\n)\n"
+		assert.Contains(t, addImportSpec(content, "", "github.com/gofiber/fiber/v3/extractors"), "\n\t\"github.com/gofiber/fiber/v3/extractors\"")
+	}
 }
