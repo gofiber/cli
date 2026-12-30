@@ -751,6 +751,10 @@ func handler(c fiber.Ctx) error {
 	}
 	return c.JSON(c.Locals("password") != nil)
 }
+
+func shadowed(c fiber.Ctx, nil string) bool {
+	return c.Locals("requestid") == nil
+}
 `)
 	writeMiddlewareSetup(t, dir)
 
@@ -763,6 +767,7 @@ func handler(c fiber.Ctx) error {
 	assert.Contains(t, content, "\tif csrf.HandlerFromContext(c) != nil || c.Locals(\"own\") != nil {\n")
 	assert.Contains(t, content, "\tif requestid.FromContext(c) == \"abc\" {\n")
 	assert.Contains(t, content, "\treturn c.JSON(c.Locals(\"password\") != nil)\n")
+	assert.Contains(t, content, "\treturn requestid.FromContext(c) == nil\n", "nil is a parameter there")
 
 	require.NoError(t, v3.MigrateMiddlewareLocals(newCmd(&bytes.Buffer{}), dir, nil, nil))
 	assert.Equal(t, content, readFile(t, file))
