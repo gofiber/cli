@@ -37,6 +37,32 @@ var _ = session.New(session.Config{
 	assert.Contains(t, buf.String(), "Migrating session middleware configs")
 }
 
+func Test_MigrateSessionConfig_BacktickImport(t *testing.T) {
+	t.Parallel()
+
+	dir, err := os.MkdirTemp("", "msession_backtick")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, os.RemoveAll(dir)) }()
+
+	file := writeTempFile(t, dir, `package main
+import (
+    `+"`github.com/gofiber/fiber/v2/middleware/session`"+`
+    "time"
+)
+var _ = session.New(session.Config{
+    Expiration: 5 * time.Minute,
+})`)
+
+	var buf bytes.Buffer
+	cmd := newCmd(&buf)
+	require.NoError(t, v3.MigrateSessionConfig(cmd, dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, "IdleTimeout:")
+	assert.NotContains(t, content, "Expiration:")
+	assert.Contains(t, buf.String(), "Migrating session middleware configs")
+}
+
 func Test_MigrateSessionConfig_KeyLookup_Cookie(t *testing.T) {
 	t.Parallel()
 

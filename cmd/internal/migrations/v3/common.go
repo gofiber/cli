@@ -3,6 +3,7 @@ package v3
 import (
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/scanner"
 	"go/token"
 	"path/filepath"
@@ -531,16 +532,47 @@ func identHasTypePattern(src, ident, typ string) bool {
 // any major version, or "" when it does not import it, or only for its side effects. A
 // migration that finds the config of a middleware by its text changes only such a file, and
 // the configs under that name: the app may have a package of the same name.
-func middlewareImportName(content, mw string) string {
-	re := regexp.MustCompile(`(?m)^\s*(?:import\s+)?(?:([\w.]+)\s+)?"github\.com/gofiber/fiber/v\d+/middleware/` + regexp.QuoteMeta(mw) + `"`)
-	m := re.FindStringSubmatch(content)
-	switch {
-	case m == nil, m[1] == "_", m[1] == ".":
-		return ""
-	case m[1] != "":
-		return m[1]
+func parseMiddlewareImports(content string) *ast.File {
+	f, err := parser.ParseFile(token.NewFileSet(), "", content, parser.ImportsOnly)
+	if err != nil && (f == nil || len(f.Imports) == 0) {
+		if wrapped, wrapErr := parser.ParseFile(token.NewFileSet(), "", "package p\n"+content, parser.ImportsOnly); wrapErr == nil || (wrapped != nil && len(wrapped.Imports) > 0) {
+			return wrapped
+		}
 	}
-	return mw
+	return f
+}
+
+func matchesFiberMiddlewareImport(importPath, mw string) bool {
+	rest, ok := strings.CutPrefix(importPath, "github.com/gofiber/fiber/v")
+	if !ok {
+		return false
+	}
+	digits := 0
+	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
+		digits++
+	}
+	return digits > 0 && rest[digits:] == "/middleware/"+mw
+}
+
+func middlewareImportName(content, mw string) string {
+	f := parseMiddlewareImports(content)
+	if f == nil {
+		return ""
+	}
+	for _, spec := range f.Imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || !matchesFiberMiddlewareImport(importPath, mw) {
+			continue
+		}
+		if spec.Name != nil {
+			if spec.Name.Name == "_" || spec.Name.Name == "." {
+				continue
+			}
+			return spec.Name.Name
+		}
+		return mw
+	}
+	return ""
 }
 
 // reFiberImport matches the import of the package of Fiber itself, at any major version.
