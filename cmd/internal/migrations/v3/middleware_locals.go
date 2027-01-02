@@ -406,6 +406,14 @@ func migrateLocalsRead(src *sourceEdits, parents map[ast.Node]ast.Node, call *as
 		return
 	}
 	if !ok {
+		// The function returns "" for a missing value, where Locals gave nil.
+		if cmpr, ok := parents[outer].(*ast.BinaryExpr); ok && (cmpr.Op == token.EQL || cmpr.Op == token.NEQ) {
+			for _, operand := range []ast.Expr{cmpr.X, cmpr.Y} {
+				if id, ok := operand.(*ast.Ident); ok && isNilIdent(id) && id.Obj == nil {
+					src.replace(operand, `""`)
+				}
+			}
+		}
 		// A variable the read declares, which the function asserts or sets later, stays an any.
 		var name *ast.Ident
 		switch p := parents[outer].(type) {
