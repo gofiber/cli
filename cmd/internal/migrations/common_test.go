@@ -303,3 +303,59 @@ func Test_MigrateGoPkgs_NearestModule(t *testing.T) {
 	assert.Equal(t, files["a/go.mod"], readFile(t, filepath.Join(dir, "a", "go.mod")))
 	assert.Contains(t, readFile(t, filepath.Join(dir, "a", "b", "go.mod")), "github.com/gofiber/fiber/v3 v3.8.0")
 }
+
+// A replaced Fiber, such as a local fork, is no longer used once the requirement moves to
+// another major version: the directive stays, and the migration names it.
+func Test_MigrateGoPkgs_UnusedReplace(t *testing.T) {
+	t.Parallel()
+
+	const (
+		requireV2 = "module example\n\ngo 1.22\n\nrequire github.com/gofiber/fiber/v2 v2.52.16\n\n"
+		requireV3 = "module example\n\ngo 1.22\n\nrequire github.com/gofiber/fiber/v3 v3.0.0\n\n"
+		advice    = ", which is no longer used now that it requires github.com/gofiber/fiber/v3. " +
+			"Replace github.com/gofiber/fiber/v3 once the replacement is on v3, or remove the directive\n"
+	)
+	for name, tc := range map[string]struct{ goMod, replace, note string }{
+		"local fork": {
+			requireV2, "replace github.com/gofiber/fiber/v2 => ../fiber\n",
+			"replaces github.com/gofiber/fiber/v2 with ../fiber" + advice,
+		},
+		"release of a fork in a block": {
+			requireV2, "replace (\n\tgithub.com/gofiber/fiber/v2 v2.52.16 => example.com/fork/v2 v2.0.1 // ours\n)\n",
+			"replaces github.com/gofiber/fiber/v2 with example.com/fork/v2 v2.0.1" + advice,
+		},
+		"target":        {requireV2, "replace github.com/gofiber/fiber/v3 => ../fiber\n", ""},
+		"other module":  {requireV2, "replace github.com/gofiber/storage/redis/v2 => ../redis\n", ""},
+		"commented out": {requireV2, "// replace github.com/gofiber/fiber/v2 => ../fiber\n", ""},
+		"unused before": {requireV3, "replace github.com/gofiber/fiber/v2 => ../fiber\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			sub := filepath.Join(dir, "tools")
+			require.NoError(t, os.Mkdir(sub, 0o750))
+			nested := filepath.Join("tools", "go.mod")
+			for _, rel := range []string{"go.mod", nested} {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, rel), []byte(tc.goMod+tc.replace), 0o600))
+			}
+			want := "Migrating Go packages\n"
+			if tc.note != "" {
+				want += "Not migrated: go.mod " + tc.note + "Not migrated: " + nested + " " + tc.note
+			}
+
+			var buf bytes.Buffer
+			target := semver.MustParse("3.8.0")
+			require.NoError(t, migrations.MigrateGoPkgs(newCmd(&buf), dir, nil, target))
+			assert.Equal(t, want, buf.String())
+			goMod := readFile(t, filepath.Join(dir, "go.mod"))
+			assert.Contains(t, goMod, "require github.com/gofiber/fiber/v3 v3.8.0\n")
+			assert.Contains(t, goMod, tc.replace)
+
+			buf.Reset()
+			require.NoError(t, migrations.MigrateGoPkgs(newCmd(&buf), dir, nil, target))
+			assert.Empty(t, buf.String())
+			assert.Equal(t, goMod, readFile(t, filepath.Join(dir, "go.mod")))
+		})
+	}
+}
