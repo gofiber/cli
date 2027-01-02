@@ -371,3 +371,57 @@ func main() {
 	assert.Equal(t, 1, strings.Count(content, note))
 	assert.Contains(t, content, "\t"+note+"\n\t_, _ = app.Test(req, 0)\n")
 }
+
+// A forced rerun finds calls that have the TestConfig of v3 already: a conversion to it, and a
+// variable, a parameter or a field of that type, stay as they are.
+func Test_MigrateAppTestConfig_KeepsTestConfig(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	calls := `func checks(app *f.App, req *http.Request, param f.TestConfig, s suite) {
+	_, _ = app.Test(req, f.TestConfig(settings{Timeout: time.Second}))
+	_, _ = app.Test(req, (f.TestConfig(settings{Timeout: time.Second})))
+	made := f.TestConfig{Timeout: time.Second}
+	_, _ = app.Test(req, made)
+	converted := f.TestConfig(settings{Timeout: time.Second})
+	_, _ = app.Test(req, converted)
+	var declared f.TestConfig
+	_, _ = app.Test(req, declared)
+	_, _ = app.Test(req, param)
+	_, _ = app.Test(req, s.cfg)
+`
+	file := writeTempFile(t, dir, `package main
+
+import (
+	"net/http"
+	"time"
+
+	f "github.com/gofiber/fiber/v3"
+)
+
+type settings struct {
+	Timeout       time.Duration
+	FailOnTimeout bool
+}
+
+type suite struct {
+	cfg     f.TestConfig
+	timeout int
+}
+
+`+calls+`	_, _ = app.Test(req, s.timeout)
+	_, _ = app.Test(req, int(time.Second/time.Millisecond))
+}
+`)
+
+	require.NoError(t, v3.MigrateAppTestConfig(newCmd(&bytes.Buffer{}), dir, nil, nil))
+
+	content := readFile(t, file)
+	assert.Contains(t, content, calls)
+	// A timeout of v2 still moves, a conversion to another type included.
+	assert.Contains(t, content, "app.Test(req, f.TestConfig{Timeout: time.Duration(s.timeout) * time.Millisecond, FailOnTimeout: true})")
+	assert.Contains(t, content, "app.Test(req, f.TestConfig{Timeout: time.Duration(int(time.Second/time.Millisecond)) * time.Millisecond, FailOnTimeout: true})")
+
+	require.NoError(t, v3.MigrateAppTestConfig(newCmd(&bytes.Buffer{}), dir, nil, nil))
+	assert.Equal(t, content, readFile(t, file))
+}

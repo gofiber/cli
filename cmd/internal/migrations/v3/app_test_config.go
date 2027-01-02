@@ -103,6 +103,9 @@ func migrateAppTestContent(content string, srcs *appSources) string {
 			return true
 		}
 		arg := call.Args[1]
+		if isTestConfig(content, arg, fiber) {
+			return true // migrated already
+		}
 		switch a := arg.(type) {
 		case *ast.CompositeLit, *ast.FuncLit:
 			return true // a TestConfig already, or not a timeout
@@ -138,6 +141,22 @@ func migrateAppTestContent(content string, srcs *appSources) string {
 		out = addImport(out, "time")
 	}
 	return out
+}
+
+// isTestConfig reports whether e is a fiber.TestConfig, as far as the file tells: a conversion
+// to it, or a variable, parameter or field that the file declares as one or makes so.
+func isTestConfig(content string, e ast.Expr, fiber string) bool {
+	const typ = "TestConfig"
+	switch e := ast.Unparen(e).(type) {
+	case *ast.CallExpr:
+		return isPkgSelector(e.Fun, fiber, typ)
+	case *ast.Ident:
+		return identHasFiberType(content, e.Name, typ) ||
+			identAssignedFrom(content, e.Name, fiberQualifier(content)+`\.`+typ+`[({]`)
+	case *ast.SelectorExpr:
+		return identHasFiberType(content, e.Sel.Name, typ)
+	}
+	return false
 }
 
 // appSources holds what the packages of a project that import Fiber declare to give an app
