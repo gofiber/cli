@@ -23,7 +23,7 @@ func migrateParamsIntErrors(content string) string {
 	if !strings.Contains(content, ".ParamsInt(") {
 		return content
 	}
-	src, ok := parseForEdits(content)
+	src, ok := parseForEditsResolved(content)
 	if !ok {
 		return content
 	}
@@ -39,7 +39,7 @@ func migrateParamsIntErrors(content string) string {
 		if !ok || sel.Sel.Name != "ParamsInt" {
 			return
 		}
-		if ident := GetBaseIdent(sel.X); ident == nil || !isFiberCtx(content, ident.Name) {
+		if ident := GetBaseIdent(sel.X); ident == nil || (!isFiberCtx(content, ident.Name) && !isCtxAlias(content, ident)) {
 			return
 		}
 
@@ -75,6 +75,58 @@ func migrateParamsIntErrors(content string) string {
 	return out
 }
 
+// isCtxAlias reports whether id is a variable that holds a Ctx of Fiber under another name, as
+// ctx does after ctx := c. It needs a file parsed with parseForEditsResolved.
+func isCtxAlias(content string, id *ast.Ident) bool {
+	for range 8 {
+		if id.Obj == nil {
+			return false
+		}
+		var value ast.Expr
+		switch d := id.Obj.Decl.(type) {
+		case *ast.ValueSpec:
+			for i, n := range d.Names {
+				if n.Name == id.Name && d.Type == nil && len(d.Names) == len(d.Values) {
+					value = d.Values[i]
+				}
+			}
+		case *ast.AssignStmt:
+			for i, l := range d.Lhs {
+				if n, ok := l.(*ast.Ident); ok && n.Name == id.Name && len(d.Lhs) == len(d.Rhs) {
+					value = d.Rhs[i]
+				}
+			}
+		}
+		next, ok := value.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		if isFiberCtx(content, next.Name) {
+			return true
+		}
+		id = next
+	}
+	return false
+}
+
+// ctxAliasUses returns the offsets in content of the identifiers that isCtxAlias reports.
+func ctxAliasUses(content string) map[int]bool {
+	uses := map[int]bool{}
+	src, ok := parseForEditsResolved(content)
+	if !ok {
+		return uses
+	}
+	ast.Inspect(src.file, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok && isCtxAlias(content, id) {
+				uses[src.offset(id.Pos())] = true
+			}
+		}
+		return true
+	})
+	return uses
+}
+
 func MigrateGenericHelpers(cmd *cobra.Command, cwd string, _, _ *semver.Version) error {
 	reParamsIntAssign := regexp.MustCompile(`(\w+)\s*,\s*(\w+)\s*:=\s*(\w+)\.ParamsInt\(([^)]*)\)`)
 	reQueryIntAssign := regexp.MustCompile(`(\w+)\s*,\s*(\w+)\s*:=\s*(\w+)\.QueryInt\(([^)]*)\)`)
@@ -98,13 +150,21 @@ func MigrateGenericHelpers(cmd *cobra.Command, cwd string, _, _ *semver.Version)
 
 		// only the methods of a Ctx of Fiber: another type may have methods of the same name
 		replaceOnCtx := func(re *regexp.Regexp, repl string, recv int) {
-			content = re.ReplaceAllStringFunc(content, func(m string) string {
-				sub := re.FindStringSubmatch(m)
-				if len(sub) <= recv || !isFiberCtx(content, sub[recv]) {
-					return m
+			matches := re.FindAllStringSubmatchIndex(content, -1)
+			if matches == nil {
+				return
+			}
+			aliases := ctxAliasUses(content)
+			src := &sourceEdits{content: content}
+			for _, m := range matches {
+				start, end := m[2*recv], m[2*recv+1]
+				if !isFiberCtx(content, content[start:end]) && !aliases[start] {
+					continue
 				}
-				return re.ReplaceAllString(m, repl)
-			})
+				text := re.ExpandString(nil, repl, content, m)
+				src.edits = append(src.edits, textEdit{start: m[0], end: m[1], text: string(text)})
+			}
+			content = src.apply()
 		}
 
 		replaceOnCtx(reParamsIntAssign, "$1, $2 := "+fiber+".Params[int]($3, $4), error(nil)", 3)
